@@ -332,13 +332,15 @@ node:
 enroller:
   # -- Extra /etc/hosts entries of the enroller pod.
   hostAliases: []
-  # -- Extra arguments for the enroller container.
+  # -- Extra arguments for the enroller container, e.g. `--max-enrollments=20` to run more than
+  # 6 enrollments at once (raise `resources.limits.memory` with it, about 30Mi each).
   extraArgs: []
   # -- Extra environment variables for the enroller container, e.g. an egress proxy.
   extraEnv: []
   extraVolumes: []
   extraVolumeMounts: []
-  # Each enrollment runs one retyc process that waits for the approval (15 minutes at most).
+  # Each enrollment runs one retyc process that waits for the approval (15 minutes at most), about
+  # 30Mi each, 6 at once (`--max-enrollments`): the others wait for their turn.
   resources:
     requests:
       cpu: 10m

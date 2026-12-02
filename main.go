@@ -58,6 +58,9 @@ func main() {
 			"Retyc organization of the RetycIdentities without spec.organizationID (enroller mode only)")
 		clusterName = flag.String("cluster-name", enroller.DefaultClusterName,
 			"prefix of the machines' default display name, \"<cluster name>/<namespace>\" (enroller mode only)")
+		maxEnrollments = flag.Int("max-enrollments", enroller.DefaultMaxEnrollments,
+			"enrollments run at once, each a retyc process that lives until its request is answered; the others "+
+				"wait (enroller mode only)")
 	)
 	klog.InitFlags(nil)
 	flag.Parse()
@@ -66,6 +69,7 @@ func main() {
 		mode: *mode, endpoint: *endpoint, retycBin: *retycBin, nodeID: *nodeID,
 		mountConfig: *mountConfig, namespace: *namespace, httpEndpoint: *httpEndpoint,
 		identityDir: *identityDir, defaultOrg: *defaultOrg, clusterName: *clusterName,
+		maxEnrollments: *maxEnrollments,
 	}
 	if err := run(opts); err != nil {
 		klog.Fatal(err)
@@ -75,6 +79,7 @@ func main() {
 type options struct {
 	mode, endpoint, retycBin, nodeID, mountConfig, namespace, httpEndpoint, identityDir string
 	defaultOrg, clusterName                                                             string
+	maxEnrollments                                                                      int
 }
 
 // defaultIdentity reads the default identity from dir and fails unless it is complete.
@@ -291,6 +296,7 @@ func runEnroller(ctx context.Context, o options) error {
 		Namespace:             namespace,
 		DefaultOrganizationID: o.defaultOrg,
 		ClusterName:           o.clusterName,
+		MaxEnrollments:        o.maxEnrollments,
 	}
 	if o.httpEndpoint != "" {
 		registry := prometheus.NewRegistry()

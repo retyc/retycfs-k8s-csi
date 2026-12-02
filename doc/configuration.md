@@ -485,6 +485,12 @@ The enroller runs one replica, replaced rather than rolled (`Recreate`), non-roo
 keys of the enrollments under way only touch its in-memory `/tmp`. It needs HTTPS to `api.retyc.com` and
 `auth.retyc.com`, like the controller.
 
+Each enrollment awaiting approval keeps a `retyc` process alive in the enroller (about 30 MiB), for as long as its
+request lives. The enroller runs 6 at once (`--max-enrollments`): a `RetycIdentity` beyond that stays `Pending` with
+the message `waiting to enroll` until one is approved, denied, expired or deleted. With more identities to approve at
+the same time, raise both the bound and the memory limit, about 30 MiB each:
+`enroller.extraArgs: ["--max-enrollments=20"]` with `enroller.resources.limits.memory: 768Mi`.
+
 Never mount a `token.json` (from `retyc auth login`) into the driver pods: the CLI would use the token stored in its
 config directory.
 
@@ -594,6 +600,7 @@ account's keys, and `kube-system` usually has many other readers (NOTES warns).
 | `--identity-dir`            | `/var/run/retycfs-csi/identity`             | where the cluster-wide identity's Secret is mounted (optional volume), read at each use            |
 | `--default-organization-id` |                                             | organization of the `RetycIdentity` without `spec.organizationID` (enroller mode)                  |
 | `--cluster-name`            | `kubernetes`                                | prefix of the machines' display name (enroller mode)                                               |
+| `--max-enrollments`         | `6`                                         | enrollments run at once, the others wait (enroller mode)                                           |
 
 `klog` flags (`-v`, `--logtostderr`, ...) are accepted as well. The three modes need an in-cluster Kubernetes client:
 the
