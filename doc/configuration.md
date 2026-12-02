@@ -87,7 +87,8 @@ What to know:
   adopting an existing storage space, changes nothing. After that, manage the members in Retyc. An entry the driver cannot
   add (a refusal of the API) does not fail the volume: the claim gets a `Warning` event
   (`InitialMembers`) and the driver does not retry. A claim whose list has no `admin` gets a `NoHumanAdmin` warning,
-  see [Storage space lifecycle](#storage-space-lifecycle-and-ownership-transfer). A malformed value is refused at creation.
+  see [Storage space lifecycle](#storage-space-lifecycle-and-ownership-transfer). A malformed value is refused at creation,
+  and so is a list of more than 10 entries: add the others in Retyc.
   The members are added in the background, right after the creation (5 minutes at most): a controller that stops
   finishes them first, which its `terminationGracePeriodSeconds` of 330 s allows.
 - <a id="warmup"></a>**Warmup.** With `csi.retycfs.com/warmup`, each mount pod lists the storage space's folders in the

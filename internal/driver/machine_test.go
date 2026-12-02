@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -48,7 +49,20 @@ func TestParseInitialMembers(t *testing.T) {
 	if m, err := parseInitialMembers(map[string]string{}); m != nil || err != nil {
 		t.Fatalf("no annotation: %v, %v", m, err)
 	}
+	list := func(n int) string {
+		entries := make([]string, n)
+		for i := range entries {
+			entries[i] = fmt.Sprintf("user%d@acme.fr", i)
+		}
+
+		return strings.Join(entries, ",")
+	}
+	if m, err := parseInitialMembers(map[string]string{AnnotationInitialMembers: list(maxInitialMembers)}); err != nil ||
+		len(m) != maxInitialMembers {
+		t.Fatalf("%d members: %v, %v", maxInitialMembers, m, err)
+	}
 	for _, raw := range []string{
+		list(maxInitialMembers + 1),
 		"", " ", "alice@acme.fr,", ",alice@acme.fr", "alice@acme.fr,,bob@acme.fr",
 		"alice@acme.fr:owner", "alice@acme.fr:", "alice@acme.fr:Admin", "alice@acme.fr:admin:x",
 		"alice", "Alice <alice@acme.fr>", "<alice@acme.fr>",

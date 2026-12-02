@@ -52,13 +52,19 @@ const (
 	roleViewer = "viewer"
 )
 
+// maxInitialMembers bounds AnnotationInitialMembers: each entry is one `retyc space user add` of the
+// controller, as the claim's identity, which whoever writes the claim would otherwise repeat
+// without end.
+const maxInitialMembers = 10
+
 // member is one entry of AnnotationInitialMembers.
 type member struct {
 	Email, Role string
 }
 
 // parseInitialMembers reads AnnotationInitialMembers, strictly: comma-separated entries, each a
-// bare e-mail address, optionally followed by ":" and a role; no empty entry, no address twice.
+// bare e-mail address, optionally followed by ":" and a role; no empty entry, no address twice, and
+// maxInitialMembers entries at most.
 // Spaces around an entry are ignored. A claim without the annotation has no initial member.
 func parseInitialMembers(annotations map[string]string) ([]member, error) {
 	raw, ok := annotations[AnnotationInitialMembers]
@@ -67,6 +73,10 @@ func parseInitialMembers(annotations map[string]string) ([]member, error) {
 	}
 	fail := func(format string, args ...any) error {
 		return fmt.Errorf("annotation %s = %q: %s", AnnotationInitialMembers, raw, fmt.Sprintf(format, args...))
+	}
+	if n := strings.Count(raw, ",") + 1; n > maxInitialMembers {
+		return nil, fmt.Errorf("annotation %s lists %d entries: at most %d, add the others in Retyc "+
+			"(`retyc space user add`)", AnnotationInitialMembers, n, maxInitialMembers)
 	}
 	var members []member
 	seen := map[string]bool{}

@@ -99,6 +99,14 @@ spec:
         'annotation csi.retycfs.com/local-file = "' + variables.ann['csi.retycfs.com/local-file'] + '": "none" cannot be combined with patterns'
       message: 'annotation csi.retycfs.com/local-file: "none" cannot be combined with patterns'
       reason: Invalid
+    # At most 10 entries (maxInitialMembers); the driver checks each one at CreateVolume.
+    - expression: >-
+        !('csi.retycfs.com/initial-members' in variables.changed)
+        || variables.ann['csi.retycfs.com/initial-members'].split(',').size() <= 10
+      message: >-
+        annotation csi.retycfs.com/initial-members: at most 10 entries, add the others in Retyc
+        (`retyc space user add`)
+      reason: Invalid
     # resource.ParseQuantity, strictly positive, and no more than the driver's ceiling
     # (mount.maxResources): above it the mount pod would get the ceiling, with an event on the claim.
     {{- $max := include "retycfs-csi.mountMaxResources" . | fromJson }}
