@@ -373,8 +373,9 @@ new object is `Blocked`. Delete those PVs (or their claims) to release it.
 ### Admission policy on the identities' Secrets
 
 The `<release>-identity-secrets` policy (`admissionPolicy.enabled`) lets only the enroller's service account create,
-update or delete Secrets of type `csi.retycfs.com/machine-identity` in the driver's namespace, and the enroller write
-no other Secret than `retycfs-identity` and `retycfs-identity-*`. Members of `system:masters` and the namespace
+update or delete Secrets of type `csi.retycfs.com/machine-identity` in the driver's namespace, or any Secret named
+`retycfs-identity` or `retycfs-identity-*` there whatever its type (the identities are found by that name), and the
+enroller write no other Secret than `retycfs-identity` and `retycfs-identity-*`. Members of `system:masters` and the namespace
 controller (deleting a namespace) pass. A cluster administrator outside `system:masters` who must repair a Secret by
 hand disables `admissionPolicy` for the time of the repair. This policy always fails closed.
 

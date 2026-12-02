@@ -427,9 +427,10 @@ cache:
 # assignment, on a claim created without storageClassName) and a static PV's claim on another
 # class are not checked; the driver still refuses them at CreateVolume or at stage.
 #
-# A second policy guards the identities' Secrets (type csi.retycfs.com/machine-identity) in the
-# release namespace: only the enroller's service account creates, updates or deletes them, and it
-# writes no other Secret than `retycfs-identity` and `retycfs-identity-*` of that type. Members of
+# A second policy guards the identities' Secrets in the release namespace, those of type
+# csi.retycfs.com/machine-identity and any Secret named `retycfs-identity` or `retycfs-identity-*`:
+# only the enroller's service account creates, updates or deletes them, and it writes no other
+# Secret than `retycfs-identity` and `retycfs-identity-*` of that type. Members of
 # system:masters are let through (break-glass).
 admissionPolicy:
   # -- Create the policies and their bindings.

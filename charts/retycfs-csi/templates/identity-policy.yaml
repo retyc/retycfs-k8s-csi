@@ -3,6 +3,11 @@ Guards the identities' Secrets in the driver's namespace: a machine account's ke
 the enroller alone, and the enroller writes nothing else. RBAC cannot say it: a Role grants verbs on
 all Secrets of a namespace, and the node plugin's write its mount pods' (Opaque) Secrets there.
 
+An identity's Secret is told by its type, and by its name too: the StorageClasses and the driver
+find an identity by name (retycfs-identity, retycfs-identity-<namespace>) and read its keys whatever
+its type, so a Secret of another type written under the name of a namespace that has no identity
+yet would be taken for its identity.
+
 Let through: system:masters (break-glass, the identity of a cluster's admin certificate), and the
 deletions of the namespace controller (a namespace being deleted would otherwise never end). An
 administrator outside system:masters disables admissionPolicy to repair a Secret by hand.
@@ -43,6 +48,11 @@ spec:
       expression: "request.operation == 'DELETE' ? oldObject : object"
     - name: identity
       expression: "has(variables.secret.type) && variables.secret.type == '{{ $type }}'"
+    # The names the identities are found by, whatever the type of the Secret.
+    - name: named
+      expression: >-
+        variables.secret.metadata.name == '{{ $secret }}'
+        || variables.secret.metadata.name.startsWith('{{ $secret }}-')
     - name: enroller
       expression: "request.userInfo.username == '{{ $enroller }}'"
   validations:
@@ -53,9 +63,15 @@ spec:
         RetycIdentity instead'
       message: "only the enroller writes the Secrets of type {{ $type }}"
       reason: Forbidden
+    - expression: "variables.enroller || !variables.named"
+      messageExpression: >-
+        'Secret ' + variables.secret.metadata.name + ' has the name of a Retyc machine identity
+        ({{ $secret }}, {{ $secret }}-<namespace>): only the enroller ({{ $enroller }}) creates, updates
+        or deletes a Secret of that name, whatever its type. Create a RetycIdentity instead'
+      message: "only the enroller writes the Secrets named {{ $secret }} and {{ $secret }}-<namespace>"
+      reason: Forbidden
     - expression: >-
-        !variables.enroller || (variables.identity && (variables.secret.metadata.name == '{{ $secret }}'
-        || variables.secret.metadata.name.startsWith('{{ $secret }}-')))
+        !variables.enroller || (variables.identity && variables.named)
       message: "the enroller only writes the Secrets {{ $secret }} and {{ $secret }}-<namespace> of type {{ $type }}"
       reason: Forbidden
 ---
