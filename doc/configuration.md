@@ -381,6 +381,24 @@ hand disables `admissionPolicy` for the time of the repair. This policy always f
 the claims' annotations alone, set `admissionPolicy.claims: false`: `admissionPolicy.enabled: false` removes this
 policy too, and with it the only thing that keeps the node plugin's service account from writing an identity.
 
+### Admission policy on the node plugin
+
+The `<release>-node-plugin` policy (`admissionPolicy.enabled`) bounds what the node plugin's service account does with
+its Role in the driver's namespace, where it creates the mount pods and their Secrets. That service account only:
+
+- creates pods named `retycfs-mount-*`, on the node its own pod runs on, without a service account token
+  (`automountServiceAccountToken: false`, the namespace's `default` service account), whose volumes are host paths,
+  emptyDirs and Secrets named `retycfs-mount-*`;
+- updates the metadata of those pods (their finalizer), never their spec, and deletes them;
+- creates, updates and deletes Secrets named `retycfs-mount-*`.
+
+Without it, the token of the node plugin, present on every node, would let whoever takes one node start a privileged
+pod on any other, run a pod as the enroller's or the controller's service account, or overwrite the Secrets of the
+namespace. The node is the one of the token (`authentication.kubernetes.io/node-name`, set by the API server for a
+pod's token); a request without it is not checked on that point. Nobody else is restricted, and the policy always
+fails closed. Do not give rights to the `default` service account of the driver's namespace: the mount pods, which are
+privileged, run as it (without its token).
+
 Examples, with a namespace, its `RetycIdentity`, a claim and two pods: [
 `examples/manifests/tenant.yaml`](../examples/manifests/tenant.yaml).
 

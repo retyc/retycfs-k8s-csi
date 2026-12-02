@@ -229,7 +229,9 @@ roleRef:
 ---
 # Node plugin, in the driver's namespace only: the mount pods and their Secrets (Opaque copies of
 # the identities they mount with, retycfs-mount-*). kubelet, not the plugin, reads the node-stage
-# secrets.
+# secrets for a stage; the plugin reads one to tell the machine of a second PV on a storage space
+# already mounted on the node. A Role cannot name these pods and Secrets (their names are generated): node-policy.yaml
+# bounds what these verbs are used for.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

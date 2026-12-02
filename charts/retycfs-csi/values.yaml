@@ -432,9 +432,15 @@ cache:
 # only the enroller's service account creates, updates or deletes them, and it writes no other
 # Secret than `retycfs-identity` and `retycfs-identity-*` of that type. Members of
 # system:masters are let through (break-glass).
+#
+# A third policy bounds the node plugin's service account in the release namespace: it only creates
+# the mount pods (retycfs-mount-*) on its own node, without a service account token, never changes
+# a pod's spec, and writes no other Secret than the mount pods' (retycfs-mount-*). Nobody else is
+# restricted by it.
 admissionPolicy:
-  # -- Create the policies and their bindings. `false` removes both, the guard of the identities'
-  # Secrets included: to drop the claims' policy alone, set `claims: false` instead.
+  # -- Create the policies and their bindings. `false` removes them all, the guards of the
+  # identities' Secrets and of the node plugin included: to drop the claims' policy alone, set
+  # `claims: false` instead.
   enabled: true
   # -- Create the policy on the claims' annotations. `false` keeps the policy on the identities'
   # Secrets, which only `enabled: false` removes; the driver still refuses an invalid claim, at
