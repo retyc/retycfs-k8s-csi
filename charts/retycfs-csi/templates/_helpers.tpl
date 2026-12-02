@@ -132,7 +132,8 @@ only with a cluster-wide identity.
 
 {{/*
 Volume and mount of the cluster-wide identity: optional, it exists once enrolled; the kubelet
-refreshes it in place when approved. The driver runs as root and reads it at each use.
+refreshes it in place when approved. The driver reads it at each use: as root in the node plugin,
+through the pod's fsGroup in the controller (kubelet then makes the files group-readable, 0440).
 */}}
 {{- define "retycfs-csi.identityVolume" -}}
 - name: identity

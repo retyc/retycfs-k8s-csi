@@ -222,6 +222,24 @@ controller:
       memory: 64Mi
     limits:
       memory: 512Mi
+  # -- Security context of the controller pods: non-root. `fsGroup` is what lets the driver read
+  # the cluster-wide identity (a Secret mounted 0400) and the three containers share the CSI socket.
+  # `null` goes back to the images' own user (root); `{}` would keep these defaults.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  # -- Security context of each container of the controller pods (csi-provisioner, csi-resizer and
+  # the driver): no privilege, no capability, a read-only root filesystem (the driver and the retyc
+  # CLI only write in the in-memory /tmp).
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}

@@ -89,6 +89,7 @@ StatefulSet's pods stay `Pending` and its events repeat the refusal.
 | `controller.extraEnv` | `[]` | Extra environment for the driver container (e.g. `HTTPS_PROXY`, `NO_PROXY`) |
 | `controller.extraVolumes` / `controller.extraVolumeMounts` | `[]` | Extra volumes for the driver container (e.g. a private CA bundle) |
 | `controller.hostAliases` | `[]` | Extra `/etc/hosts` entries |
+| `controller.podSecurityContext` / `controller.securityContext` | non-root (65532, `fsGroup`), no capability, read-only root filesystem | Security contexts of the controller pods and of their three containers; `null` goes back to root |
 | `controller.{podAnnotations,podLabels,nodeSelector,tolerations,affinity,topologySpreadConstraints,priorityClassName}` | | Scheduling (anti-affinity example in values.yaml) |
 | `enroller.resources` | requests `cpu: 10m`, `memory: 32Mi`; limits `memory: 256Mi` | Enroller container resources (one `retyc machine enroll` process per pending enrollment) |
 | `enroller.extraArgs` / `extraEnv` / `extraVolumes` / `extraVolumeMounts` / `hostAliases` | `[]` | Same as the controller's (egress proxy, private CA bundle...) |
