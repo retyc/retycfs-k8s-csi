@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -187,7 +188,8 @@ func (s *NodeServer) NodeStageVolume(
 }
 
 // stageSpec builds the mount pod spec of a stage request: settings from the claim's annotations
-// over the volume context (a static PV's volumeAttributes), credentials from the node-stage
+// over the volume context (a static PV's volumeAttributes, whose read-only alone the claim cannot
+// turn off), credentials from the node-stage
 // secrets (a tenant's) or the driver's default identity, never for a volume of a tenant class (see
 // checkDefaultIdentity), and a tenant identity only in the namespace it was enrolled for (see
 // checkIdentityNamespace). The claim the volume context names must be the one bound to the volume's
@@ -220,6 +222,11 @@ func (s *NodeServer) stageSpec(
 			settings[k] = v
 		}
 		claim = pvc
+	}
+	// Read-only is the one setting a claim cannot relax: whoever writes a static PV read-only (its
+	// volumeAttributes) decides it, not the owner of the claim.
+	if ro, err := strconv.ParseBool(vc[AnnotationReadOnly]); err == nil && ro {
+		settings[AnnotationReadOnly] = vc[AnnotationReadOnly]
 	}
 	ms, err := parseMountSettings(settings)
 	if err != nil {

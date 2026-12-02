@@ -4,7 +4,7 @@
 # The mount settings are read at stage from volumeAttributes, with the same keys as the PVC
 # annotations (csi.retycfs.com/uid is mandatory: every file of the mount belongs to it, and only a pod
 # running with that UID can write). Add pvcName and pvcNamespace to have the claim's annotations
-# read too: they win over volumeAttributes. The chart's ValidatingAdmissionPolicy requires
+# read too: they win over volumeAttributes (except read-only "true", which a claim cannot turn off). The chart's ValidatingAdmissionPolicy requires
 # csi.retycfs.com/uid on every claim of its StorageClasses, so the claim below carries it as well.
 #
 # On a tenant StorageClass (one with node-stage secrets, such as retycfs-rwx-tenant), the PV must

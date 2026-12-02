@@ -115,7 +115,8 @@ retyc --json space ls    # id + title
 
 The mount settings of a static PV are read from its `volumeAttributes`, with the **same keys as the annotations**
 (`csi.retycfs.com/uid` is required there too). Add `pvcName` and `pvcNamespace` to have the claim's annotations read as
-well: they then win over `volumeAttributes`. Without them, only `volumeAttributes` count (on a tenant class they are
+well: they then win over `volumeAttributes`, except `csi.retycfs.com/read-only: "true"`, which the claim cannot turn
+off. Without them, only `volumeAttributes` count (on a tenant class they are
 required, see below). The chart's admission policy
 requires `csi.retycfs.com/uid` on the claim of a static PV on its classes, so put it on both. Fill in and apply
 [`examples/manifests/static-pv.yaml`](../examples/manifests/static-pv.yaml), with

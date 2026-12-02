@@ -572,6 +572,29 @@ func TestNodeStageStaticPV(t *testing.T) {
 		t.Fatalf("args = %q", args)
 	}
 
+	// Read-only on the PV is not relaxed by the claim; the claim may still ask for it alone.
+	for _, tc := range []struct {
+		pv, claim string
+		want      bool
+	}{{"true", "false", true}, {"true", "", true}, {"false", "true", true}, {"", "true", true}, {"false", "", false}} {
+		e := newNodeEnv(t)
+		req := e.stageRequest(nil)
+		annotations := map[string]string{AnnotationUID: "7"}
+		if tc.pv != "" {
+			req.VolumeContext[AnnotationReadOnly] = tc.pv
+		}
+		if tc.claim != "" {
+			annotations[AnnotationReadOnly] = tc.claim
+		}
+		e.claim(annotations)
+		if c := e.stage(req); c != codes.Aborted {
+			t.Fatalf("stage = %v", c)
+		}
+		if got := slices.Contains(e.pod().Spec.Containers[0].Args, "--read-only"); got != tc.want {
+			t.Fatalf("PV read-only %q, claim %q: --read-only = %t, want %t", tc.pv, tc.claim, got, tc.want)
+		}
+	}
+
 	// Without a claim: the attributes alone, and the default identity.
 	e2 := newNodeEnv(t)
 	req = e2.stageRequest(nil)
