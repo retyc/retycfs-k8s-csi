@@ -122,6 +122,13 @@ requires `csi.retycfs.com/uid` on the claim of a static PV on its classes, so pu
 `persistentVolumeReclaimPolicy: Retain`: the provisioner
 never deletes volumes it did not create.
 
+**Reserve a static PV for its claim with `spec.claimRef`** (name and namespace). Kubernetes binds a PV without one to
+the first claim that matches it, in any namespace, which then mounts the storage space with the PV's settings and
+identity. When `volumeAttributes` names a claim, the node plugin also checks the binding itself: it reads the claim's
+PV (`spec.volumeName`) and refuses the stage with `FailedPrecondition` unless that PV is one of the volume handle and
+its `claimRef` is that claim (name, namespace and UID). A PV bound to another claim than the one it names is therefore
+never mounted with that claim's settings and identity.
+
 **A static PV of a tenant class needs its own `nodeStageSecretRef`.** kubelet takes the node-stage secret from the PV,
 not from the StorageClass: the provisioner copies it there for the volumes it creates, but a static PV only has what
 you write. Without it, kubelet stages the volume with no credentials, and the driver would fall back to its
@@ -135,6 +142,9 @@ lives in the driver's namespace, and the claim in
 tenant identity with no claim (`FailedPrecondition ... names no claim namespace`):
 
 ```yaml
+  claimRef:
+    name: <claim>
+    namespace: <the claim's namespace>
   csi:
     driver: csi.retycfs.com
     volumeHandle: <space ID>

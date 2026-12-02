@@ -190,7 +190,8 @@ func (s *NodeServer) NodeStageVolume(
 // over the volume context (a static PV's volumeAttributes), credentials from the node-stage
 // secrets (a tenant's) or the driver's default identity, never for a volume of a tenant class (see
 // checkDefaultIdentity), and a tenant identity only in the namespace it was enrolled for (see
-// checkIdentityNamespace).
+// checkIdentityNamespace). The claim the volume context names must be the one bound to the volume's
+// PV (see checkClaimBound): its namespace decides which identity may mount the volume.
 func (s *NodeServer) stageSpec(
 	ctx context.Context, req *csi.NodeStageVolumeRequest,
 ) (*mountpod.Spec, *corev1.PersistentVolumeClaim, error) {
@@ -211,6 +212,9 @@ func (s *NodeServer) stageSpec(
 		}
 		if err != nil {
 			return nil, nil, status.Errorf(codes.Unavailable, "reading claim %s/%s: %v", namespace, name, err)
+		}
+		if err := s.checkClaimBound(ctx, req.GetVolumeId(), pvc); err != nil {
+			return nil, nil, err
 		}
 		for k, v := range pvc.Annotations {
 			settings[k] = v

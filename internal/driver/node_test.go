@@ -253,15 +253,18 @@ func newNodeEnvWith(t *testing.T, configure func(*mountpod.Config)) *nodeEnv {
 	return e
 }
 
-// volume creates the volume's PV, without a class: kubelet only stages a volume that has a PV,
-// and the driver checks it before using its own identity.
+// volume creates the volume's PV, without a class, bound to the claim of e.claim: kubelet only
+// stages a volume that has a PV, and the driver checks it before using its own identity.
 func (e *nodeEnv) volume() {
 	e.t.Helper()
 	pv := &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "pv-data"},
-		Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{
-			CSI: &corev1.CSIPersistentVolumeSource{Driver: DriverName, VolumeHandle: testVolume},
-		}},
+		Spec: corev1.PersistentVolumeSpec{
+			ClaimRef: &corev1.ObjectReference{Namespace: "team", Name: "data", UID: "pvc-uid"},
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{Driver: DriverName, VolumeHandle: testVolume},
+			},
+		},
 	}
 	_, err := e.kube.CoreV1().PersistentVolumes().Create(context.Background(), pv, metav1.CreateOptions{})
 	if err != nil && !apierrors.IsAlreadyExists(err) {
@@ -271,9 +274,10 @@ func (e *nodeEnv) volume() {
 
 func (e *nodeEnv) claim(annotations map[string]string) {
 	e.t.Helper()
-	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
-		Name: "data", Namespace: "team", UID: "pvc-uid", Annotations: annotations,
-	}}
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "team", UID: "pvc-uid", Annotations: annotations},
+		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-data"},
+	}
 	ctx := context.Background()
 	e.volume()
 	if _, err := e.kube.CoreV1().PersistentVolumeClaims("team").Update(ctx, pvc, metav1.UpdateOptions{}); err == nil {

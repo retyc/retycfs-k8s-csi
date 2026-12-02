@@ -92,6 +92,47 @@ func checkIdentityNamespace(
 	return nil
 }
 
+// checkClaimBound refuses, with FailedPrecondition, a claim that the volume context names without
+// being the one the volume's PV is bound to. The volume context of a static PV is free text
+// (volumeAttributes), and NodeStageVolume carries neither the PV nor the claim that uses it: without
+// this check, a PV written for a claim of one namespace and bound by a claim of another (a PV
+// without spec.claimRef goes to the first claim that matches it) would be mounted with the settings
+// of the former, and with its namespace's identity, for the pods of the latter.
+//
+// The PV is the claim's own (spec.volumeName, which the PV controller sets when it binds them): it
+// must be a PV of the driver for the volume handle, and its claimRef must name the claim, UID
+// included. An API error is Unavailable: kubelet retries.
+func (s *NodeServer) checkClaimBound(ctx context.Context, volumeID string, claim *corev1.PersistentVolumeClaim) error {
+	ref := claim.Namespace + "/" + claim.Name
+	if claim.Spec.VolumeName == "" {
+		return status.Errorf(codes.FailedPrecondition, "volume %s names claim %s, which is bound to no PV: the "+
+			"volume is used through another claim than the one its PV was written for (set spec.claimRef on a "+
+			"static PV)", volumeID, ref)
+	}
+	pv, err := s.Kube.CoreV1().PersistentVolumes().Get(ctx, claim.Spec.VolumeName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return status.Errorf(codes.FailedPrecondition, "volume %s names claim %s, whose PV %s is not found", volumeID,
+			ref, claim.Spec.VolumeName)
+	}
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "volume %s: reading PV %s of claim %s: %v", volumeID,
+			claim.Spec.VolumeName, ref, err)
+	}
+	if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != DriverName || pv.Spec.CSI.VolumeHandle != volumeID {
+		return status.Errorf(codes.FailedPrecondition, "volume %s names claim %s, which is bound to PV %s, a PV of "+
+			"another volume: the volume is used through another claim than the one its PV was written for", volumeID,
+			ref, pv.Name)
+	}
+	if cr := pv.Spec.ClaimRef; cr == nil || cr.Namespace != claim.Namespace || cr.Name != claim.Name ||
+		cr.UID != claim.UID {
+		return status.Errorf(codes.FailedPrecondition, "volume %s names claim %s, but its PV %s is not bound to that "+
+			"claim: the volume is used through another claim than the one its PV was written for", volumeID, ref,
+			pv.Name)
+	}
+
+	return nil
+}
+
 // nodeStageSecretParam is the StorageClass parameter that gives its volumes node-stage secrets:
 // the chart sets it on the tenant classes, whose volumes must never be mounted with the driver's
 // own identity.
