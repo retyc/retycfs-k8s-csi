@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
@@ -13,6 +14,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/retyc/retycfs-k8s-csi/internal/identity"
+	"github.com/retyc/retycfs-k8s-csi/internal/mountpod"
 )
 
 // DefaultIdentityDir is where the driver's own Secret is mounted (an optional volume): the default
@@ -103,34 +105,125 @@ func checkIdentityNamespace(
 // must be a PV of the driver for the volume handle, and its claimRef must name the claim, UID
 // included. An API error is Unavailable: kubelet retries.
 func (s *NodeServer) checkClaimBound(ctx context.Context, volumeID string, claim *corev1.PersistentVolumeClaim) error {
+	_, err := s.boundPV(ctx, volumeID, claim)
+
+	return err
+}
+
+// boundPV returns the PV a claim is bound to, checked as checkClaimBound says.
+func (s *NodeServer) boundPV(
+	ctx context.Context, volumeID string, claim *corev1.PersistentVolumeClaim,
+) (*corev1.PersistentVolume, error) {
 	ref := claim.Namespace + "/" + claim.Name
 	if claim.Spec.VolumeName == "" {
-		return status.Errorf(codes.FailedPrecondition, "volume %s names claim %s, which is bound to no PV: the "+
+		return nil, status.Errorf(codes.FailedPrecondition, "volume %s names claim %s, which is bound to no PV: the "+
 			"volume is used through another claim than the one its PV was written for (set spec.claimRef on a "+
 			"static PV)", volumeID, ref)
 	}
 	pv, err := s.Kube.CoreV1().PersistentVolumes().Get(ctx, claim.Spec.VolumeName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return status.Errorf(codes.FailedPrecondition, "volume %s names claim %s, whose PV %s is not found", volumeID,
-			ref, claim.Spec.VolumeName)
+		return nil, status.Errorf(codes.FailedPrecondition, "volume %s names claim %s, whose PV %s is not found",
+			volumeID, ref, claim.Spec.VolumeName)
 	}
 	if err != nil {
-		return status.Errorf(codes.Unavailable, "volume %s: reading PV %s of claim %s: %v", volumeID,
+		return nil, status.Errorf(codes.Unavailable, "volume %s: reading PV %s of claim %s: %v", volumeID,
 			claim.Spec.VolumeName, ref, err)
 	}
 	if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != DriverName || pv.Spec.CSI.VolumeHandle != volumeID {
-		return status.Errorf(codes.FailedPrecondition, "volume %s names claim %s, which is bound to PV %s, a PV of "+
-			"another volume: the volume is used through another claim than the one its PV was written for", volumeID,
-			ref, pv.Name)
+		return nil, status.Errorf(codes.FailedPrecondition, "volume %s names claim %s, which is bound to PV %s, a PV "+
+			"of another volume: the volume is used through another claim than the one its PV was written for",
+			volumeID, ref, pv.Name)
 	}
 	if cr := pv.Spec.ClaimRef; cr == nil || cr.Namespace != claim.Namespace || cr.Name != claim.Name ||
 		cr.UID != claim.UID {
-		return status.Errorf(codes.FailedPrecondition, "volume %s names claim %s, but its PV %s is not bound to that "+
-			"claim: the volume is used through another claim than the one its PV was written for", volumeID, ref,
+		return nil, status.Errorf(codes.FailedPrecondition, "volume %s names claim %s, but its PV %s is not bound to "+
+			"that claim: the volume is used through another claim than the one its PV was written for", volumeID, ref,
 			pv.Name)
 	}
 
+	return pv, nil
+}
+
+// checkSharedMount refuses, with FailedPrecondition, to publish a volume for a claim whose PV would
+// mount it as another Retyc machine than the one its mount pod on this node runs as.
+//
+// kubelet stages a volume once per node, by volume handle: when two PVs share a handle (one storage
+// space given to two namespaces), the pods of the second PV get the mount staged for the first,
+// without a NodeStageVolume the driver could check. With different identities (a tenant PV per
+// namespace, or a global PV and a tenant one), they would read and write as the first one's
+// machine, with its role in the storage space. The same machine on both sides is let through, as
+// before: one mount serves both, with the settings of the first.
+//
+// Only a publish that names another claim than the mount pod's is checked: the machine of that
+// claim's PV is read from its node-stage Secret, or is the driver's own without one. A mount pod
+// that records no machine (it has no machine.json) is not checked.
+func (s *NodeServer) checkSharedMount(ctx context.Context, req *csi.NodePublishVolumeRequest) error {
+	vc := req.GetVolumeContext()
+	name, namespace := vc[volumeContextPVCName], claimNamespace(vc)
+	if s.Kube == nil || name == "" || namespace == "" {
+		return nil
+	}
+	volumeID := req.GetVolumeId()
+	st, err := s.Pods.Get(ctx, s.NodeID, volumeID)
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "volume %s: %v", volumeID, err)
+	}
+	if st.Pod == nil || (st.PVCName == name && st.PVCNamespace == namespace) {
+		return nil
+	}
+	mounted := st.Pod.Annotations[mountpod.AnnotationMachineID]
+	if mounted == "" {
+		return nil
+	}
+	wanted, err := s.claimMachine(ctx, volumeID, namespace, name)
+	if err != nil {
+		return err
+	}
+	if wanted != mounted {
+		return status.Errorf(codes.FailedPrecondition, "volume %s is already mounted on node %s for claim %s/%s, as "+
+			"another Retyc machine than the one of claim %s/%s: one mount per node serves every PV of a storage "+
+			"space, so it is not published for a claim of another identity. Run the pods of the two claims on "+
+			"different nodes, or give both PVs the same identity", volumeID, s.NodeID, st.PVCNamespace, st.PVCName,
+			namespace, name)
+	}
+
 	return nil
+}
+
+// claimMachine returns the Retyc machine a claim's PV mounts the volume as: the machine_id of its
+// node-stage Secret, or of the driver's own identity for a PV without one.
+func (s *NodeServer) claimMachine(ctx context.Context, volumeID, namespace, name string) (string, error) {
+	claim, err := s.Kube.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", status.Errorf(codes.FailedPrecondition, "volume %s: claim %s/%s not found", volumeID, namespace, name)
+	}
+	if err != nil {
+		return "", status.Errorf(codes.Unavailable, "volume %s: reading claim %s/%s: %v", volumeID, namespace, name, err)
+	}
+	pv, err := s.boundPV(ctx, volumeID, claim)
+	if err != nil {
+		return "", err
+	}
+	ref := pv.Spec.CSI.NodeStageSecretRef
+	if ref == nil {
+		creds, err := identity.FromDir(s.IdentityDir)
+		if err != nil {
+			return "", status.Errorf(codes.Unavailable, "reading the driver's identity in %s: %v", s.IdentityDir, err)
+		}
+
+		return creds.MachineID(), nil
+	}
+	secret, err := s.Kube.CoreV1().Secrets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+		return "", status.Errorf(codes.FailedPrecondition, "volume %s: node-stage Secret %s/%s of PV %s: %v", volumeID,
+			ref.Namespace, ref.Name, pv.Name, err)
+	}
+	if err != nil {
+		return "", status.Errorf(codes.Unavailable, "volume %s: reading node-stage Secret %s/%s of PV %s: %v", volumeID,
+			ref.Namespace, ref.Name, pv.Name, err)
+	}
+
+	return identity.FromData(secret.Data).MachineID(), nil
 }
 
 // nodeStageSecretParam is the StorageClass parameter that gives its volumes node-stage secrets:

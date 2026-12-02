@@ -166,6 +166,13 @@ handle with no PV at all is refused too (kubelet only stages a volume that has o
 exists, or that has none, is not refused. The node plugin needs `get` and `list` on
 PersistentVolumes and `get` on StorageClasses (in the chart's ClusterRole).
 
+**Two PVs on one storage space share one mount per node.** kubelet stages a volume once per node, by volume handle:
+the pods of the second PV get the mount staged for the first, with its settings. The node plugin lets it through when
+both PVs mount the storage space as the same Retyc machine (the same identity Secret, or the driver's own identity for
+both). With different identities, a tenant PV per namespace for instance, it refuses to publish the volume for the
+second claim (`FailedPrecondition ... as another Retyc machine`): its pods would otherwise read and write with the
+first identity's role. Run the pods of the two claims on different nodes, or give both PVs the same identity.
+
 ## VolumeAttributesClass (versioning)
 
 The `versioning` parameter of a VolumeAttributesClass (`true` or `false`) sets the storage space's versioning, at creation

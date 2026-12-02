@@ -629,6 +629,9 @@ func (s *NodeServer) NodePublishVolume(
 	if source == "" || target == "" || req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume ID, staging and target paths are required")
 	}
+	if err := s.checkSharedMount(ctx, req); err != nil {
+		return nil, err
+	}
 	// kubelet does not stage a volume again for a new pod while another pod on the node still
 	// uses it: a dead staging mount has to be repaired here, or the pod never starts.
 	if err := s.repairStaging(ctx, req.GetVolumeId(), source); err != nil {

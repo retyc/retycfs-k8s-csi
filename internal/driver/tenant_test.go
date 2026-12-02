@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
@@ -13,6 +14,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/retyc/retycfs-k8s-csi/internal/identity"
 )
 
 // addPV creates a PV of the driver for testVolume in class, with or without a node-stage secret
@@ -217,6 +220,86 @@ func TestStageClaimBound(t *testing.T) {
 			}
 			if !e.podGone() {
 				t.Fatal("a mount pod was created for a claim that is not the PV's")
+			}
+		})
+	}
+}
+
+// Two PVs on one storage space: kubelet stages it once per node, so the publish for the second
+// claim is refused when its PV mounts the space as another machine, and let through otherwise.
+func TestPublishSharedMount(t *testing.T) {
+	ctx := context.Background()
+	machine := func(id string) map[string]string {
+		m := machineSecrets("key-" + id)
+		m[identity.MachineFile] = `{"version":1,"machine_id":"` + id + `"}`
+
+		return m
+	}
+	for _, tc := range []struct {
+		name      string
+		secret    string // the node-stage Secret of the second PV, "" for none (the driver's identity)
+		secretID  string // the machine of that Secret
+		want      codes.Code
+		wantInMsg string
+	}{
+		{"same machine, the driver's", "", "", codes.OK, ""},
+		{"same machine, from a Secret", "retycfs-identity-other", "m-default", codes.OK, ""},
+		{"another machine", "retycfs-identity-other", "m-other", codes.FailedPrecondition, "another Retyc machine"},
+		{"Secret gone", "retycfs-identity-gone", "", codes.FailedPrecondition, "not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newNodeEnv(t)
+			e.s.IdentityDir = identityDir(t, machine("m-default"))
+			e.claim(map[string]string{AnnotationUID: "1000"})
+			e.stageReady()
+
+			pv := &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "pv-other"},
+				Spec: corev1.PersistentVolumeSpec{
+					ClaimRef: &corev1.ObjectReference{Namespace: "other", Name: "shared", UID: "other-uid"},
+					PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+						Driver: DriverName, VolumeHandle: testVolume,
+					}},
+				},
+			}
+			if tc.secret != "" {
+				pv.Spec.CSI.NodeStageSecretRef = &corev1.SecretReference{Name: tc.secret, Namespace: testNS}
+			}
+			if tc.secretID != "" {
+				data := map[string][]byte{}
+				for k, v := range machine(tc.secretID) {
+					data[k] = []byte(v)
+				}
+				secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: tc.secret, Namespace: testNS}, Data: data}
+				if _, err := e.kube.CoreV1().Secrets(testNS).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "other", UID: "other-uid"},
+				Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-other"},
+			}
+			if _, err := e.kube.CoreV1().PersistentVolumes().Create(ctx, pv, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.kube.CoreV1().PersistentVolumeClaims("other").Create(ctx, pvc, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			publish := func(name, namespace string) error {
+				_, err := e.s.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
+					VolumeId: testVolume, StagingTargetPath: e.staging, TargetPath: e.target,
+					VolumeContext: map[string]string{volumeContextPVCName: name, volumeContextNamespace: namespace},
+				})
+
+				return err
+			}
+			err := publish("shared", "other")
+			if status.Code(err) != tc.want || !strings.Contains(status.Convert(err).Message(), tc.wantInMsg) {
+				t.Fatalf("publish for the second claim = %v, want %v with %q", err, tc.want, tc.wantInMsg)
+			}
+			// The claim the volume was staged for is never checked.
+			if err := publish("data", "team"); err != nil {
+				t.Fatalf("publish for the staged claim = %v", err)
 			}
 		})
 	}
