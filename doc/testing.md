@@ -68,11 +68,11 @@ make shell-server            # then: kubectl -n retycfs-system get pods (make sh
 
 From the host, on the server's address:
 
-| Service    | URL                                                                         |
-|------------|-----------------------------------------------------------------------------|
-| Privatebin | http://192.168.57.10 (once `examples/manifests/privatebin.yaml` is applied) |
-| Jaeger     | http://192.168.57.10:8081                                                   |
-| Prometheus | http://192.168.57.10:8082                                                   |
+| Service    | URL                                 |
+|------------|-------------------------------------|
+| Privatebin | https://192.168.57.10 (self-signed) |
+| Jaeger     | http://192.168.57.10:8081           |
+| Prometheus | http://192.168.57.10:8082           |
 
 `make vm-helm` creates `retycfs-system` with the `privileged` Pod Security label and installs the chart with
 `identity.organizationID`. The enroller then requests the cluster's machine account; `vm-helm` returns once the pods are

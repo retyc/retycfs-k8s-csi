@@ -163,7 +163,7 @@ resource "incus_instance" "agent" {
 output "urls" {
   description = "From the host"
   value = {
-    privatebin = "http://${local.server_ip}"
+    privatebin = "https://${local.server_ip}"
     jaeger     = "http://${local.server_ip}:8081"
     prometheus = "http://${local.server_ip}:8082"
   }

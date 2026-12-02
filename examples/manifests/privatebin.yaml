@@ -162,6 +162,11 @@ metadata:
   namespace: privatebin
   labels:
     app: privatebin
+  annotations:
+    # HTTPS with Traefik's self-signed default certificate: PrivateBin needs WebCrypto, which browsers only
+    # allow in a secure context (HTTPS or localhost).
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
 spec:
   rules:
     - http:
