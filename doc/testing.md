@@ -115,6 +115,39 @@ keeping them; `tofu apply`, in `vm/`, starts them again.
   `incus exec retycfs-csi -- cat /var/log/cloud-init-output.log`. `tofu apply -replace=incus_instance.server` starts
   again (`incus_instance.agent[0]` for the agent).
 
+## Automated scenarios (`make e2e`)
+
+`test/e2e` (build tag `e2e`) runs failure scenarios against the running test cluster, from the host: the Kubernetes API
+on `https://192.168.57.10:6443` (kubeconfig read from the server through `incus exec`, never written to disk),
+`kubectl exec` and the node-level commands through `incus exec`. The cluster must be ready: nodes, driver pods and the
+`RetycIdentity` `default` `Approved`, checked before any scenario.
+
+```sh
+make e2e                                   # every scenario, one after the other (~5 min)
+make e2e E2E_RUN=TestKillMountPod/sigkill  # one of them
+make e2e E2E_RUN=TestBaseline E2E_KEEP=1   # keep the namespace of a failed scenario
+```
+
+Each scenario works in its own namespace (`e2e-<test>-<n>`), with claims of `retycfs-rwx` (uid 1000, cache TTL
+10 s), and writes a dataset derived from a seed (about 300 files, ~70 MiB: names, sizes and contents follow from it),
+which it checks file by file (SHA-256) through another node. Once it is over, whether it passed or not, it deletes its
+namespace and checks that the driver left nothing behind: no PV, mount pod or mount Secret, no FUSE mount, staging
+directory or spool file on the nodes, no storage space in Retyc (listed by the controller's `retyc`, with the
+cluster-wide identity); and that every driver pod is ready, none restarted unless the scenario meant it.
+
+| Scenario                   | What breaks                                         | What must hold                                                                                                                                 |
+|----------------------------|-----------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------|
+| `TestBaseline`             | nothing                                             | same files on both nodes; a rename and a delete show on the other node; another UID reads but cannot write                                     |
+| `TestKillMountPod/sigkill` | SIGKILL of a mount process while a pod writes       | the mount pod is replaced, the writer writes again without a restart; every file it was told written (`cp` checks `close()`) is intact        |
+| `TestKillMountPod/delete`  | deletion of that mount pod (drain, then exit)       | the same                                                                                                                                       |
+| `TestRedisOutage`          | Redis scaled to 0 for a while (multi mode only)     | the mounts read and write on their memory cache, no mount pod replaced, no pod restarted; once Redis is back, writes show on the other node |
+
+Without Redis, every listing past the CLI's 10 s set-aside waits for its dial timeout (~20 to 30 s): the scenario
+allows it and logs the delay.
+
+The VMs run on the same machine: `make e2e` caps Go (`GOMAXPROCS=2`, `-p 1`) and the scenarios run one at a time.
+Each claim is a storage space of 20 GiB, the API's floor, deleted with its namespace.
+
 ## Scenarios to check
 
 In the server (`make shell-server`, `cd /src`):
