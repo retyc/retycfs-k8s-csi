@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,7 +25,7 @@ func TestBaseline(t *testing.T) {
 
 	d := NewDataset(SmallDataset("baseline"))
 	s.WriteDataset("writer", d)
-	s.VerifyDataset("writer", d, 30*time.Second)
+	s.VerifyDataset("writer", d, crossNodeDelay)
 	s.VerifyDataset("reader", d, crossNodeDelay)
 
 	// A rename and a delete through the writer.
@@ -136,12 +137,16 @@ func TestKillMountPod(t *testing.T) {
 			s.StartPod(PodSpec{Name: "reader", Node: s.Server, Claim: c.Name, UID: ownerUID})
 			d := NewDataset(SmallDataset("kill-" + k.name))
 			s.WriteDataset("reader", d)
+			// busybox tar does not check close(): verify before the kill, which must not take
+			// the blame for a failed upload.
+			s.VerifyDataset("reader", d, crossNodeDelay)
 
 			before, err := s.MountPod(s.Ctx, c, node)
 			if err != nil {
 				t.Fatalf("mount pod of the writer's node: %v", err)
 			}
 			s.waitWrites("writer", 5, time.Minute)
+			started := s.ContainerStarted("writer")
 			start := time.Now()
 			k.kill(s, c, node)
 			after := s.WaitMountPodReplaced(c, node, before.UID)
@@ -150,8 +155,8 @@ func TestKillMountPod(t *testing.T) {
 			// The writer writes again through the mount that came back, without a restart.
 			okNow, _, _ := writerLog(s.Logs("writer"))
 			s.waitWrites("writer", len(okNow)+5, recoveryTimeout)
-			if n := s.PodRestarts("writer"); n != 0 {
-				t.Errorf("writer restarted %d times: the mount should come back without a restart", n)
+			if s.ContainerStarted("writer") != started {
+				t.Errorf("the writer's container restarted: the mount should come back without a restart")
 			}
 			s.stopWriter("writer")
 			ok, fails, _ := writerLog(s.Logs("writer"))
@@ -171,11 +176,12 @@ func TestKillMountPod(t *testing.T) {
 func (s *Scenario) waitWrites(pod string, n int, wait time.Duration) {
 	s.T.Helper()
 	var got int
-	err := poll(s.Ctx, wait, 2*time.Second, func(context.Context) (bool, error) {
-		ok, _, _ := writerLog(s.Logs(pod))
+	err := poll(s.Ctx, wait, 2*time.Second, func(ctx context.Context) (bool, error) {
+		log, err := s.logs(ctx, pod)
+		ok, _, _ := writerLog(log)
 		got = len(ok)
 
-		return got >= n, nil
+		return got >= n, err
 	})
 	if err != nil {
 		s.T.Fatalf("%s: %d successful writes, want %d: %v\n%s", pod, got, n, err, tail(s.Logs(pod), 10))
@@ -188,10 +194,11 @@ func (s *Scenario) stopWriter(pod string) {
 	if _, err := s.Sh(s.Ctx, s.NS, pod, "touch /tmp/stop"); err != nil {
 		s.T.Fatalf("stopping %s: %v", pod, err)
 	}
-	err := poll(s.Ctx, time.Minute, time.Second, func(context.Context) (bool, error) {
-		_, _, done := writerLog(s.Logs(pod))
+	err := poll(s.Ctx, time.Minute, time.Second, func(ctx context.Context) (bool, error) {
+		log, err := s.logs(ctx, pod)
+		_, _, done := writerLog(log)
 
-		return done, nil
+		return done, err
 	})
 	if err != nil {
 		s.T.Fatalf("%s did not stop: %v", pod, err)
@@ -248,7 +255,6 @@ func TestRedisOutage(t *testing.T) {
 	if s.Agent == "" {
 		t.Skip("single mode: no Redis")
 	}
-	const sts = "statefulset/retycfs-csi-redis"
 	s.AllowRestarts("retycfs-csi-redis")
 	c := s.NewClaim("data", nil)
 	s.StartPod(PodSpec{Name: "a", Node: s.Server, Claim: c.Name, UID: ownerUID})
@@ -265,25 +271,18 @@ func TestRedisOutage(t *testing.T) {
 		mountUIDs[node] = string(p.UID)
 	}
 
-	if out, err := s.Kubectl(s.Ctx, nil, "-n", s.DriverNS, "scale", sts, "--replicas=0"); err != nil {
+	started := map[string]time.Time{}
+	for _, pod := range []string{"a", "b"} {
+		started[pod] = s.ContainerStarted(pod)
+	}
+
+	// Registered before the scale, which may apply and still return an error; it runs before the
+	// scenario's teardown (cleanups run last-in first-out). An interrupted run is TestMain's.
+	t.Cleanup(func() { restoreRedis(t) })
+	redisStopped.Store(true)
+	if out, err := s.Kubectl(s.Ctx, nil, "-n", s.DriverNS, "scale", redisSTS, "--replicas=0"); err != nil {
 		t.Fatalf("stopping Redis: %v %s", err, out)
 	}
-	restored := false
-	restore := func() {
-		if restored {
-			return
-		}
-		restored = true
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-		defer cancel()
-		if out, err := s.Kubectl(ctx, nil, "-n", s.DriverNS, "scale", sts, "--replicas=1"); err != nil {
-			t.Errorf("starting Redis again: %v %s", err, out)
-		}
-		if out, err := s.Kubectl(ctx, nil, "-n", s.DriverNS, "rollout", "status", sts, "--timeout=3m"); err != nil {
-			t.Errorf("Redis not back: %v %s", err, out)
-		}
-	}
-	t.Cleanup(restore) // before the scenario's teardown: cleanups run last-in first-out
 	if err := poll(s.Ctx, 2*time.Minute, 2*time.Second, func(ctx context.Context) (bool, error) {
 		pods, err := s.Kube.CoreV1().Pods(s.DriverNS).List(ctx, metav1.ListOptions{
 			LabelSelector: "app.kubernetes.io/name=redis",
@@ -308,12 +307,13 @@ func TestRedisOutage(t *testing.T) {
 	s.writeSeq("a", "during-outage", 4321)
 	s.waitDigests("a", "during-outage", map[string]string{"during-outage": SeqSHA256(4321)}, outageDelay)
 
-	restore()
+	restoreRedis(t)
 	t.Log("Redis back")
 	s.writeSeq("a", "after-outage", 1234)
 	for _, pod := range []string{"a", "b"} {
-		s.waitDigests(pod, "during-outage", map[string]string{"during-outage": SeqSHA256(4321)}, crossNodeDelay)
-		s.waitDigests(pod, "after-outage", map[string]string{"after-outage": SeqSHA256(1234)}, crossNodeDelay)
+		// The mounts may still be waiting out a dial timeout, then go back to Redis.
+		s.waitDigests(pod, "during-outage", map[string]string{"during-outage": SeqSHA256(4321)}, outageDelay)
+		s.waitDigests(pod, "after-outage", map[string]string{"after-outage": SeqSHA256(1234)}, outageDelay)
 	}
 	for _, node := range s.Nodes() {
 		p, err := s.MountPod(s.Ctx, c, node)
@@ -322,8 +322,8 @@ func TestRedisOutage(t *testing.T) {
 		}
 	}
 	for _, pod := range []string{"a", "b"} {
-		if n := s.PodRestarts(pod); n != 0 {
-			t.Errorf("pod %s restarted %d times", pod, n)
+		if s.ContainerStarted(pod) != started[pod] {
+			t.Errorf("the container of pod %s restarted", pod)
 		}
 	}
 }
@@ -335,4 +335,36 @@ func (s *Scenario) writeSeq(pod, name string, n int) {
 	if out, err := s.Sh(s.Ctx, s.NS, pod, script); err != nil {
 		s.T.Fatalf("writing %s through %s: %v %s", name, pod, err, out)
 	}
+}
+
+// redisSTS is the chart's Redis (subchart, release retycfs-csi).
+const redisSTS = "statefulset/retycfs-csi-redis"
+
+// redisStopped tells that a scenario scaled Redis to 0 and has not scaled it back.
+var redisStopped atomic.Bool
+
+// restoreRedis scales Redis back to 1 and waits for it, if a scenario stopped it.
+func restoreRedis(t testing.TB) {
+	if !redisStopped.Load() {
+		return
+	}
+	if err := startRedis(); err != nil {
+		t.Errorf("%v", err)
+	}
+}
+
+// startRedis scales Redis to 1 and waits for it to be ready.
+func startRedis() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	if out, err := cluster.Kubectl(ctx, nil, "-n", cluster.DriverNS, "scale", redisSTS, "--replicas=1"); err != nil {
+		return fmt.Errorf("starting Redis again: %w %s", err, out)
+	}
+	if out, err := cluster.Kubectl(ctx, nil, "-n", cluster.DriverNS, "rollout", "status", redisSTS,
+		"--timeout=3m"); err != nil {
+		return fmt.Errorf("redis not back: %w %s", err, out)
+	}
+	redisStopped.Store(false)
+
+	return nil
 }

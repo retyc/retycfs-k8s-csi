@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -73,7 +74,7 @@ func Begin(t *testing.T) *Scenario {
 	t.Cleanup(func() {
 		defer cancel()
 		// A fresh context: the scenario's may have expired, the checks must still run.
-		cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		cctx, ccancel := context.WithTimeout(context.Background(), 20*time.Minute)
 		defer ccancel()
 		s.Ctx = cctx
 		if t.Failed() && os.Getenv("E2E_KEEP") != "" {
@@ -143,6 +144,16 @@ func (s *Scenario) NewClaim(name string, annotations map[string]string) Claim {
 	}
 	s.handles = append(s.handles, c.Handle)
 	s.T.Logf("claim %s bound to %s, storage space %s", name, c.PV, c.Handle)
+	// The leftover check looks for the space in this listing: it must see it while it exists, or
+	// that check could never fail.
+	err = poll(s.Ctx, time.Minute, 5*time.Second, func(ctx context.Context) (bool, error) {
+		ids, err := s.RetycSpaceIDs(ctx)
+
+		return err == nil && ids[c.Handle], err
+	})
+	if err != nil {
+		s.T.Fatalf("storage space %s of claim %s not listed in Retyc: %v", c.Handle, name, err)
+	}
 
 	return c
 }
@@ -204,30 +215,38 @@ func (s *Scenario) StartPod(p PodSpec) {
 	}
 }
 
-// PodRestarts is the restart count of a pod's containers.
-func (s *Scenario) PodRestarts(name string) int32 {
+// ContainerStarted is when the container of a running pod of the scenario started. The pods
+// never restart (RestartPolicyNever): a container that died leaves its pod Failed, and the test
+// fails here. Comparing two calls tells that the container ran all along.
+func (s *Scenario) ContainerStarted(name string) time.Time {
 	s.T.Helper()
 	pod, err := s.Kube.CoreV1().Pods(s.NS).Get(s.Ctx, name, metav1.GetOptions{})
 	if err != nil {
 		s.T.Fatalf("reading pod %s: %v", name, err)
 	}
-	var n int32
-	for _, cs := range pod.Status.ContainerStatuses {
-		n += cs.RestartCount
+	if pod.Status.Phase != corev1.PodRunning || len(pod.Status.ContainerStatuses) == 0 ||
+		pod.Status.ContainerStatuses[0].State.Running == nil {
+		s.T.Fatalf("pod %s is not running: %s", name, pod.Status.Phase)
 	}
 
-	return n
+	return pod.Status.ContainerStatuses[0].State.Running.StartedAt.Time
 }
 
 // Logs is the log of a pod of the scenario.
 func (s *Scenario) Logs(name string) string {
 	s.T.Helper()
-	raw, err := s.Kube.CoreV1().Pods(s.NS).GetLogs(name, &corev1.PodLogOptions{}).DoRaw(s.Ctx)
+	out, err := s.logs(s.Ctx, name)
 	if err != nil {
 		s.T.Fatalf("reading the log of %s: %v", name, err)
 	}
 
-	return string(raw)
+	return out
+}
+
+func (s *Scenario) logs(ctx context.Context, name string) (string, error) {
+	raw, err := s.Kube.CoreV1().Pods(s.NS).GetLogs(name, &corev1.PodLogOptions{}).DoRaw(ctx)
+
+	return string(raw), err
 }
 
 // WriteDataset unpacks the dataset on the volume through a pod (tar over kubectl exec). Use a pod
@@ -327,8 +346,14 @@ func (s *Scenario) events(kind, name string) string {
 	return strings.Join(msgs, "; ")
 }
 
-// health is the restart count of every pod of the driver but the mount pods, by name.
-type health map[string]int32
+// health is, for every pod of the driver but the mount pods, by name, its UID and the restart
+// count of its containers.
+type health map[string]podHealth
+
+type podHealth struct {
+	uid      string
+	restarts int32
+}
 
 func (s *Scenario) snapshotHealth() health {
 	s.T.Helper()
@@ -344,14 +369,14 @@ func (s *Scenario) snapshotHealth() health {
 		for _, cs := range p.Status.ContainerStatuses {
 			n += cs.RestartCount
 		}
-		h[p.Name] = n
+		h[p.Name] = podHealth{uid: string(p.UID), restarts: n}
 	}
 
 	return h
 }
 
-// checkHealth checks that every pod of the driver is ready, and that none restarted during the
-// scenario, but those it restarted on purpose.
+// checkHealth checks that every pod of the driver is ready, and that none restarted, was replaced
+// or went away during the scenario, but those it restarted on purpose.
 func (s *Scenario) checkHealth() {
 	s.T.Helper()
 	err := poll(s.Ctx, 3*time.Minute, 3*time.Second, func(ctx context.Context) (bool, error) {
@@ -373,9 +398,18 @@ func (s *Scenario) checkHealth() {
 		s.T.Errorf("driver unhealthy after the scenario: %v", err)
 	}
 	var restarted []string
-	for name, n := range s.snapshotHealth() {
-		if before, ok := s.health[name]; ok && n > before && !s.allowed(name) {
-			restarted = append(restarted, fmt.Sprintf("%s (%d → %d)", name, before, n))
+	now := s.snapshotHealth()
+	for name, before := range s.health {
+		if s.allowed(name) {
+			continue
+		}
+		switch after, ok := now[name]; {
+		case !ok:
+			restarted = append(restarted, name+" (gone)")
+		case after.uid != before.uid:
+			restarted = append(restarted, name+" (replaced)")
+		case after.restarts > before.restarts:
+			restarted = append(restarted, fmt.Sprintf("%s (%d → %d restarts)", name, before.restarts, after.restarts))
 		}
 	}
 	sort.Strings(restarted)
@@ -398,6 +432,15 @@ func (s *Scenario) allowed(name string) bool {
 func (s *Scenario) teardown() {
 	s.T.Helper()
 	ctx := s.Ctx
+	// A claim that NewClaim gave up on may have been bound since: check its volume too.
+	if pvs, err := s.Kube.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{}); err == nil {
+		for _, pv := range pvs.Items {
+			if pv.Spec.ClaimRef != nil && pv.Spec.ClaimRef.Namespace == s.NS && pv.Spec.CSI != nil &&
+				!slices.Contains(s.handles, pv.Spec.CSI.VolumeHandle) {
+				s.handles = append(s.handles, pv.Spec.CSI.VolumeHandle)
+			}
+		}
+	}
 	if err := s.Kube.CoreV1().Namespaces().Delete(ctx, s.NS, metav1.DeleteOptions{}); err != nil {
 		s.T.Errorf("deleting namespace %s: %v", s.NS, err)
 
@@ -454,22 +497,29 @@ func (s *Scenario) checkNoLeftovers(handle string) {
 	if err != nil {
 		s.T.Errorf("volume %s: %v", handle, err)
 	}
+	// kubelet unstages on its own schedule (NodeUnstageVolume returns Aborted while the mount pod
+	// drains): the node-side state may lag behind the API objects.
 	for _, node := range s.Nodes() {
 		script := fmt.Sprintf(`grep -c 'retyc://%[1]s' /proc/self/mountinfo || true
 test -e %[2]s && echo staging || true
 test -d %[3]s/%[1]s && find %[3]s/%[1]s -mindepth 1 | head -n 5 || true`, handle, s.StagingDir(handle), s.SpoolDir)
-		out, err := s.NodeShell(ctx, node, script)
-		if err != nil {
-			s.T.Errorf("inspecting %s: %v", node, err)
+		err := poll(ctx, 2*time.Minute, 5*time.Second, func(ctx context.Context) (bool, error) {
+			out, err := s.NodeShell(ctx, node, script)
+			if err != nil {
+				return false, err
+			}
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			if lines[0] != "0" {
+				return false, fmt.Errorf("still mounted (%s mounts)", lines[0])
+			}
+			if len(lines) > 1 {
+				return false, fmt.Errorf("left: %s", strings.Join(lines[1:], ", "))
+			}
 
-			continue
-		}
-		lines := strings.Split(strings.TrimSpace(out), "\n")
-		if lines[0] != "0" {
-			s.T.Errorf("volume %s still mounted on %s (%s mounts)", handle, node, lines[0])
-		}
-		if len(lines) > 1 {
-			s.T.Errorf("volume %s left on %s: %s", handle, node, strings.Join(lines[1:], ", "))
+			return true, nil
+		})
+		if err != nil {
+			s.T.Errorf("volume %s on %s: %v", handle, node, err)
 		}
 	}
 	// The API lists a storage space for a few seconds after its deletion.

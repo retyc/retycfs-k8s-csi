@@ -130,17 +130,19 @@ make e2e E2E_RUN=TestBaseline E2E_KEEP=1   # keep the namespace of a failed scen
 
 Each scenario works in its own namespace (`e2e-<test>-<n>`), with claims of `retycfs-rwx` (uid 1000, cache TTL
 10 s), and writes a dataset derived from a seed (about 300 files, ~70 MiB: names, sizes and contents follow from it),
-which it checks file by file (SHA-256) through another node. Once it is over, whether it passed or not, it deletes its
+which it checks file by file (SHA-256) through the other node (through the same one in single mode). Once it is over, whether it passed or not, it deletes its
 namespace and checks that the driver left nothing behind: no PV, mount pod or mount Secret, no FUSE mount, staging
 directory or spool file on the nodes, no storage space in Retyc (listed by the controller's `retyc`, with the
-cluster-wide identity); and that every driver pod is ready, none restarted unless the scenario meant it.
+cluster-wide identity, which must have listed it while the claim existed); and that every driver pod is ready, none
+restarted, replaced or gone unless the scenario meant it. The preflight also starts Redis again if a run interrupted
+during `TestRedisOutage` left it scaled to 0 (Ctrl-C restores it at once).
 
 | Scenario                   | What breaks                                         | What must hold                                                                                                                                 |
 |----------------------------|-----------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------|
 | `TestBaseline`             | nothing                                             | same files on both nodes; a rename and a delete show on the other node; another UID reads but cannot write                                     |
-| `TestKillMountPod/sigkill` | SIGKILL of a mount process while a pod writes       | the mount pod is replaced, the writer writes again without a restart; every file it was told written (`cp` checks `close()`) is intact        |
+| `TestKillMountPod/sigkill` | SIGKILL of a mount process while a pod writes       | the mount pod is replaced, the writer writes again, its container never restarted; every file it was told written (`cp` checks `close()`) is intact        |
 | `TestKillMountPod/delete`  | deletion of that mount pod (drain, then exit)       | the same                                                                                                                                       |
-| `TestRedisOutage`          | Redis scaled to 0 for a while (multi mode only)     | the mounts read and write on their memory cache, no mount pod replaced, no pod restarted; once Redis is back, writes show on the other node |
+| `TestRedisOutage`          | Redis scaled to 0 for a while (multi mode only)     | the mounts read and write on their memory cache, no mount pod replaced, no container restarted; once Redis is back, writes show on the other node |
 
 Without Redis, every listing past the CLI's 10 s set-aside waits for its dial timeout (~20 to 30 s): the scenario
 allows it and logs the delay.
