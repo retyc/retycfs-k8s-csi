@@ -21,6 +21,8 @@ type FileConfig struct {
 	HostAliases      []corev1.HostAlias            `json:"hostAliases,omitempty"`
 	HostPID          bool                          `json:"hostPID,omitempty"`
 	Resources        corev1.ResourceRequirements   `json:"resources,omitzero"`
+	// MaxResources caps what the claims' annotations ask for; see Config.MaxResources.
+	MaxResources corev1.ResourceRequirements `json:"maxResources,omitzero"`
 	// PriorityClassName "" keeps system-node-critical.
 	PriorityClassName string `json:"priorityClassName,omitempty"`
 	KubeletDir        string `json:"kubeletDir,omitempty"`
@@ -62,7 +64,7 @@ func ParseConfig(data []byte) (Config, Cache, error) {
 	cfg := Config{
 		Image: fc.Image, CLIVersion: fc.CLIVersion, ImagePullPolicy: fc.ImagePullPolicy,
 		ImagePullSecrets: fc.ImagePullSecrets, ExtraEnv: fc.ExtraEnv, HostAliases: fc.HostAliases,
-		HostPID: fc.HostPID, Resources: fc.Resources, PriorityClassName: fc.PriorityClassName,
+		HostPID: fc.HostPID, Resources: fc.Resources, MaxResources: fc.MaxResources, PriorityClassName: fc.PriorityClassName,
 		KubeletDir: fc.KubeletDir, SpoolRoot: fc.SpoolDir, MetricsPort: fc.MetricsPort,
 	}
 	if fc.DrainTimeout != "" {

@@ -4,7 +4,7 @@
 # The mount settings are read at stage from volumeAttributes, with the same keys as the PVC
 # annotations (csi.retycfs.com/uid is mandatory: every file of the mount belongs to it, and only a pod
 # running with that UID can write). Add pvcName and pvcNamespace to have the claim's annotations
-# read too: they win over volumeAttributes. The chart's ValidatingAdmissionPolicy requires
+# read too: they win over volumeAttributes (except read-only "true", which a claim cannot turn off). The chart's ValidatingAdmissionPolicy requires
 # csi.retycfs.com/uid on every claim of its StorageClasses, so the claim below carries it as well.
 #
 # On a tenant StorageClass (one with node-stage secrets, such as retycfs-rwx-tenant), the PV must
@@ -13,6 +13,10 @@
 # (FailedPrecondition) rather than mount the storage space with the driver's cluster-wide identity. It
 # also needs pvcName and pvcNamespace: the identity is checked against the claim's namespace.
 # The tenant's machine needs access to the storage space (an admin adds it in Retyc).
+#
+# spec.claimRef reserves the PV for its claim: without it, the first claim that matches the PV binds
+# it, in any namespace. When volumeAttributes names a claim (pvcName, pvcNamespace), the node plugin
+# also refuses the stage unless the PV is bound to that very claim.
 #
 # Static PVs are never deleted by the provisioner (no provisioned-by annotation), so
 # reclaimPolicy: Retain is the honest value here — Delete would leave a Released PV with a
@@ -27,6 +31,9 @@ spec:
     storage: 1Gi
   persistentVolumeReclaimPolicy: Retain
   storageClassName: retycfs-rwx-retain
+  claimRef:                                    # the claim below, and no other
+    name: retycfs-adopted
+    namespace: REPLACE-WITH-CLAIM-NAMESPACE
   csi:
     driver: csi.retycfs.com
     volumeHandle: REPLACE-WITH-SPACE-ID        # e.g. 01a06bd5-45b6-7489-bc18-04990d98b0c2
@@ -44,6 +51,7 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: retycfs-adopted
+  namespace: REPLACE-WITH-CLAIM-NAMESPACE
   annotations:
     csi.retycfs.com/uid: "1000"
 spec:

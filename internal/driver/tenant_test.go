@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
@@ -13,6 +14,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/retyc/retycfs-k8s-csi/internal/identity"
 )
 
 // addPV creates a PV of the driver for testVolume in class, with or without a node-stage secret
@@ -85,11 +88,17 @@ func TestStageDefaultIdentityTenantCheck(t *testing.T) {
 			req.VolumeContext = map[string]string{AnnotationUID: "1000"}
 			if tc.bound {
 				pvc := &corev1.PersistentVolumeClaim{
-					ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "team"},
+					ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "team", UID: "pvc-uid"},
 					Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-static"},
 				}
 				if _, err := e.kube.CoreV1().PersistentVolumeClaims("team").Create(context.Background(), pvc,
 					metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				pv, _ := e.kube.CoreV1().PersistentVolumes().Get(context.Background(), "pv-static", metav1.GetOptions{})
+				pv.Spec.ClaimRef = &corev1.ObjectReference{Namespace: "team", Name: "data", UID: "pvc-uid"}
+				if _, err := e.kube.CoreV1().PersistentVolumes().Update(context.Background(), pv,
+					metav1.UpdateOptions{}); err != nil {
 					t.Fatal(err)
 				}
 				req.VolumeContext[volumeContextPVCName], req.VolumeContext[volumeContextNamespace] = "data", "team"
@@ -105,11 +114,12 @@ func TestStageDefaultIdentityTenantCheck(t *testing.T) {
 	}
 }
 
-// Tenant secrets in the request: no lookup of the PV at all. The API down while checking: Unavailable.
+// Tenant secrets in the request: the PVs are not listed (the claim's own is read, see
+// checkClaimBound). The API down while checking: Unavailable.
 func TestStageDefaultIdentityTenantCheckAPI(t *testing.T) {
 	e := newNodeEnv(t)
 	e.claim(map[string]string{AnnotationUID: "1000"})
-	e.kube.PrependReactor("*", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
+	e.kube.PrependReactor("list", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("connection refused")
 	})
 	tenant := machineSecrets("tenant-key")
@@ -157,5 +167,140 @@ func TestStageDefaultIdentityAllPVs(t *testing.T) {
 	}
 	if !e.podGone() {
 		t.Fatal("a mount pod was created with the driver's identity")
+	}
+}
+
+// The claim a volume context names must be the one bound to the volume's PV: a static PV written
+// for a claim of one namespace and bound by a claim of another is not mounted with the settings and
+// the identity of the former.
+func TestStageClaimBound(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		change  func(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim)
+		message string
+	}{
+		{"claim not bound", func(_ *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) {
+			pvc.Spec.VolumeName = ""
+		}, "bound to no PV"},
+		{"PV bound to a claim of another namespace", func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) {
+			pv.Spec.ClaimRef = &corev1.ObjectReference{Namespace: "other", Name: "data", UID: "other-uid"}
+		}, "not bound to that claim"},
+		{"PV bound to a former claim of the name", func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) {
+			pv.Spec.ClaimRef.UID = "former-uid"
+		}, "not bound to that claim"},
+		{"PV not bound", func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) {
+			pv.Spec.ClaimRef = nil
+		}, "not bound to that claim"},
+		{"claim bound to a PV of another volume", func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) {
+			pv.Spec.CSI.VolumeHandle = "another-space"
+		}, "a PV of another volume"},
+		{"claim bound to a PV that is gone", func(_ *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) {
+			pvc.Spec.VolumeName = "gone"
+		}, "is not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newNodeEnv(t)
+			e.claim(map[string]string{AnnotationUID: "1000"})
+			pv, _ := e.kube.CoreV1().PersistentVolumes().Get(ctx, "pv-data", metav1.GetOptions{})
+			pvc, _ := e.kube.CoreV1().PersistentVolumeClaims("team").Get(ctx, "data", metav1.GetOptions{})
+			tc.change(pv, pvc)
+			if _, err := e.kube.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.kube.CoreV1().PersistentVolumeClaims("team").Update(ctx, pvc, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			// With the tenant's secrets as without: the check comes before the identity.
+			for _, secrets := range []map[string]string{nil, machineSecrets("tenant-key")} {
+				_, err := e.s.NodeStageVolume(ctx, e.stageRequest(secrets))
+				if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), tc.message) {
+					t.Fatalf("stage = %v, want FailedPrecondition with %q", err, tc.message)
+				}
+			}
+			if !e.podGone() {
+				t.Fatal("a mount pod was created for a claim that is not the PV's")
+			}
+		})
+	}
+}
+
+// Two PVs on one storage space: kubelet stages it once per node, so the publish for the second
+// claim is refused when its PV mounts the space as another machine, and let through otherwise.
+func TestPublishSharedMount(t *testing.T) {
+	ctx := context.Background()
+	machine := func(id string) map[string]string {
+		m := machineSecrets("key-" + id)
+		m[identity.MachineFile] = `{"version":1,"machine_id":"` + id + `"}`
+
+		return m
+	}
+	for _, tc := range []struct {
+		name      string
+		secret    string // the node-stage Secret of the second PV, "" for none (the driver's identity)
+		secretID  string // the machine of that Secret
+		want      codes.Code
+		wantInMsg string
+	}{
+		{"same machine, the driver's", "", "", codes.OK, ""},
+		{"same machine, from a Secret", "retycfs-identity-other", "m-default", codes.OK, ""},
+		{"another machine", "retycfs-identity-other", "m-other", codes.FailedPrecondition, "another Retyc machine"},
+		{"Secret gone", "retycfs-identity-gone", "", codes.FailedPrecondition, "not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newNodeEnv(t)
+			e.s.IdentityDir = identityDir(t, machine("m-default"))
+			e.claim(map[string]string{AnnotationUID: "1000"})
+			e.stageReady()
+
+			pv := &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "pv-other"},
+				Spec: corev1.PersistentVolumeSpec{
+					ClaimRef: &corev1.ObjectReference{Namespace: "other", Name: "shared", UID: "other-uid"},
+					PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+						Driver: DriverName, VolumeHandle: testVolume,
+					}},
+				},
+			}
+			if tc.secret != "" {
+				pv.Spec.CSI.NodeStageSecretRef = &corev1.SecretReference{Name: tc.secret, Namespace: testNS}
+			}
+			if tc.secretID != "" {
+				data := map[string][]byte{}
+				for k, v := range machine(tc.secretID) {
+					data[k] = []byte(v)
+				}
+				secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: tc.secret, Namespace: testNS}, Data: data}
+				if _, err := e.kube.CoreV1().Secrets(testNS).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "other", UID: "other-uid"},
+				Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-other"},
+			}
+			if _, err := e.kube.CoreV1().PersistentVolumes().Create(ctx, pv, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.kube.CoreV1().PersistentVolumeClaims("other").Create(ctx, pvc, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			publish := func(name, namespace string) error {
+				_, err := e.s.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
+					VolumeId: testVolume, StagingTargetPath: e.staging, TargetPath: e.target,
+					VolumeContext: map[string]string{volumeContextPVCName: name, volumeContextNamespace: namespace},
+				})
+
+				return err
+			}
+			err := publish("shared", "other")
+			if status.Code(err) != tc.want || !strings.Contains(status.Convert(err).Message(), tc.wantInMsg) {
+				t.Fatalf("publish for the second claim = %v, want %v with %q", err, tc.want, tc.wantInMsg)
+			}
+			// The claim the volume was staged for is never checked.
+			if err := publish("data", "team"); err != nil {
+				t.Fatalf("publish for the staged claim = %v", err)
+			}
+		})
 	}
 }

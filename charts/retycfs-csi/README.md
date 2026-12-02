@@ -89,6 +89,7 @@ StatefulSet's pods stay `Pending` and its events repeat the refusal.
 | `controller.extraEnv` | `[]` | Extra environment for the driver container (e.g. `HTTPS_PROXY`, `NO_PROXY`) |
 | `controller.extraVolumes` / `controller.extraVolumeMounts` | `[]` | Extra volumes for the driver container (e.g. a private CA bundle) |
 | `controller.hostAliases` | `[]` | Extra `/etc/hosts` entries |
+| `controller.podSecurityContext` / `controller.securityContext` | non-root (65532, `fsGroup`), no capability, read-only root filesystem | Security contexts of the controller pods and of their three containers; `null` goes back to root |
 | `controller.{podAnnotations,podLabels,nodeSelector,tolerations,affinity,topologySpreadConstraints,priorityClassName}` | | Scheduling (anti-affinity example in values.yaml) |
 | `enroller.resources` | requests `cpu: 10m`, `memory: 32Mi`; limits `memory: 256Mi` | Enroller container resources (one `retyc machine enroll` process per pending enrollment) |
 | `enroller.extraArgs` / `extraEnv` / `extraVolumes` / `extraVolumeMounts` / `hostAliases` | `[]` | Same as the controller's (egress proxy, private CA bundle...) |
@@ -105,6 +106,7 @@ StatefulSet's pods stay `Pending` and its events repeat the refusal.
 | `mount.extraEnv` / `mount.hostAliases` | `[]` | Extra environment (after the driver's) and `/etc/hosts` entries of the mount pods |
 | `mount.hostPID` | `false` | Share the host PID namespace (diagnosis only) |
 | `mount.resources` | requests `cpu: 50m`, `memory: 96Mi`; limit `memory: 384Mi` | Default resources, overridden per claim by the `csi.retycfs.com/mount-*` annotations |
+| `mount.maxResources` | `{}` (requests `cpu: 2`, `memory: 4Gi`; limit `memory: 8Gi`) | Ceilings of the `csi.retycfs.com/mount-*` annotations: refused above by the admission policy, lowered to the ceiling by the driver |
 | `mount.drainTimeout` | `5m` | Time a stopping mount pod gets to send its pending writes |
 | `mount.priorityClassName` | `""` | Empty means `system-node-critical` |
 | `mount.spoolDir` | `/var/lib/retycfs-csi/spool` | Host directory of the spools, one per volume |
@@ -116,6 +118,7 @@ StatefulSet's pods stay `Pending` and its events repeat the refusal.
 | `cache.redis.external.url` | `""` | URL of your own Redis (7.4+, standalone), stored in a Secret by the chart |
 | `cache.redis.external.existingSecret` / `existingSecretKey` | `""` / `RETYC_CACHE_REDIS_URL` | Existing Secret holding the URL instead |
 | `admissionPolicy.enabled` | `true` | `ValidatingAdmissionPolicy` on the annotations of the claims of the chart's StorageClasses, and on the identities' Secrets (type `csi.retycfs.com/machine-identity`) of the release namespace |
+| `admissionPolicy.claims` | `true` | `false` drops the claims' policy alone and keeps the ones on the identities' Secrets and on the node plugin's service account, which only `admissionPolicy.enabled: false` removes |
 | `admissionPolicy.failurePolicy` | `Fail` | `Fail` or `Ignore` when the claims policy cannot be evaluated; only the claims of the chart's classes are matched. The Secrets policy always fails closed |
 | `redis.*` | see values | Values of the Redis subchart (`maxmemory`, resources...) |
 

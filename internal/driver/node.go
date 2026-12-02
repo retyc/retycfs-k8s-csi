@@ -7,6 +7,8 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,6 +47,7 @@ const (
 	reasonMountGaveUp   = "MountGaveUp"
 	reasonMountOOM      = "MountOOMKilled"
 	reasonConfigChanged = "MountConfigChanged"
+	reasonCapped        = "MountResourcesCapped"
 )
 
 // NodeServer implements csi.NodeServer. NodeStageVolume starts a retycfs mount pod per volume,
@@ -187,10 +190,12 @@ func (s *NodeServer) NodeStageVolume(
 }
 
 // stageSpec builds the mount pod spec of a stage request: settings from the claim's annotations
-// over the volume context (a static PV's volumeAttributes), credentials from the node-stage
+// over the volume context (a static PV's volumeAttributes, whose read-only alone the claim cannot
+// turn off), credentials from the node-stage
 // secrets (a tenant's) or the driver's default identity, never for a volume of a tenant class (see
 // checkDefaultIdentity), and a tenant identity only in the namespace it was enrolled for (see
-// checkIdentityNamespace).
+// checkIdentityNamespace). The claim the volume context names must be the one bound to the volume's
+// PV (see checkClaimBound): its namespace decides which identity may mount the volume.
 func (s *NodeServer) stageSpec(
 	ctx context.Context, req *csi.NodeStageVolumeRequest,
 ) (*mountpod.Spec, *corev1.PersistentVolumeClaim, error) {
@@ -212,15 +217,31 @@ func (s *NodeServer) stageSpec(
 		if err != nil {
 			return nil, nil, status.Errorf(codes.Unavailable, "reading claim %s/%s: %v", namespace, name, err)
 		}
+		if err := s.checkClaimBound(ctx, req.GetVolumeId(), pvc); err != nil {
+			return nil, nil, err
+		}
 		for k, v := range pvc.Annotations {
 			settings[k] = v
 		}
 		claim = pvc
 	}
+	// Read-only is the one setting a claim cannot relax: whoever writes a static PV read-only (its
+	// volumeAttributes) decides it, not the owner of the claim.
+	if ro, err := strconv.ParseBool(vc[AnnotationReadOnly]); err == nil && ro {
+		settings[AnnotationReadOnly] = vc[AnnotationReadOnly]
+	}
 	ms, err := parseMountSettings(settings)
 	if err != nil {
 		return nil, nil, status.Errorf(codes.InvalidArgument, "volume %s (claim %s/%s): %v", req.GetVolumeId(),
 			namespace, name, err)
+	}
+	// Above the administrator's ceilings, the mount pod gets the ceiling (mountpod.Manager.Capped).
+	if _, lowered := s.Pods.Capped(ms.Resources); len(lowered) > 0 {
+		klog.Warningf("NodeStageVolume: volume %s (claim %s/%s): %s", req.GetVolumeId(), namespace, name,
+			strings.Join(lowered, ", "))
+		s.event(claim, corev1.EventTypeWarning, reasonCapped, "The mount pod of volume %s gets less than the "+
+			"csi.retycfs.com/mount-* annotations ask for: %s (the ceilings of the driver, mount.maxResources)",
+			req.GetVolumeId(), strings.Join(lowered, ", "))
 	}
 	creds, err := resolveIdentity(req.GetSecrets(), s.IdentityDir, func() error {
 		return s.checkDefaultIdentity(ctx, req.GetVolumeId(), claim)
@@ -617,6 +638,9 @@ func (s *NodeServer) NodePublishVolume(
 	target := req.GetTargetPath()
 	if source == "" || target == "" || req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume ID, staging and target paths are required")
+	}
+	if err := s.checkSharedMount(ctx, req); err != nil {
+		return nil, err
 	}
 	// kubelet does not stage a volume again for a new pod while another pod on the node still
 	// uses it: a dead staging mount has to be repaired here, or the pod never starts.

@@ -15,6 +15,10 @@
   "kubeletDir" .Values.node.kubeletDir
   "spoolDir" $m.spoolDir
 }}
+{{- /* Only when set: the node plugin has the same defaults, and one older than this key refuses it. */}}
+{{- if $m.maxResources }}
+{{- $_ := set $cfg "maxResources" (include "retycfs-csi.mountMaxResources" . | fromJson) }}
+{{- end }}
 {{- /* The Redis URL itself comes from a Secret (RETYC_CACHE_REDIS_URL in the node plugin's env). */}}
 {{- if eq .Values.cache.store "redis" }}
 {{- $_ := set $cfg "redis" (dict "highConfidentiality" .Values.cache.highConfidentiality) }}

@@ -413,6 +413,12 @@ PV's claim on another class. The driver still refuses an invalid claim at `Creat
   The node plugin is trusted with all of them: its Role reads every Secret of the namespace (it copies an identity
   into each mount pod's Secret), so a compromised node plugin has every machine's keys, as it already has the data
   of every volume mounted on its node.
+- **Node plugin policy**: the node plugin's service account creates pods and Secrets in the driver's namespace, which
+  admits privileged pods, and its token is on every node. A `ValidatingAdmissionPolicy` (`<release>-node-plugin`,
+  always fail-closed) keeps that token to the mount pods: pods named `retycfs-mount-*`, created on the node the token
+  comes from, without a service account token, mounting only host paths, emptyDirs and their own Secret; no change of
+  a pod's spec; and no other Secret than `retycfs-mount-*`. Taking one node therefore gives neither a privileged pod
+  on another node, nor the enroller's or the controller's service account, nor the Secrets it could not already read.
 - **Identity Secrets policy**: a `ValidatingAdmissionPolicy` (`<release>-identity-secrets`, always fail-closed) lets
   only
   the enroller's service account create, update or delete the Secrets of type `csi.retycfs.com/machine-identity` of the

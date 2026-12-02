@@ -87,7 +87,8 @@ What to know:
   adopting an existing storage space, changes nothing. After that, manage the members in Retyc. An entry the driver cannot
   add (a refusal of the API) does not fail the volume: the claim gets a `Warning` event
   (`InitialMembers`) and the driver does not retry. A claim whose list has no `admin` gets a `NoHumanAdmin` warning,
-  see [Storage space lifecycle](#storage-space-lifecycle-and-ownership-transfer). A malformed value is refused at creation.
+  see [Storage space lifecycle](#storage-space-lifecycle-and-ownership-transfer). A malformed value is refused at creation,
+  and so is a list of more than 10 entries: add the others in Retyc.
   The members are added in the background, right after the creation (5 minutes at most): a controller that stops
   finishes them first, which its `terminationGracePeriodSeconds` of 330 s allows.
 - <a id="warmup"></a>**Warmup.** With `csi.retycfs.com/warmup`, each mount pod lists the storage space's folders in the
@@ -115,12 +116,20 @@ retyc --json space ls    # id + title
 
 The mount settings of a static PV are read from its `volumeAttributes`, with the **same keys as the annotations**
 (`csi.retycfs.com/uid` is required there too). Add `pvcName` and `pvcNamespace` to have the claim's annotations read as
-well: they then win over `volumeAttributes`. Without them, only `volumeAttributes` count (on a tenant class they are
+well: they then win over `volumeAttributes`, except `csi.retycfs.com/read-only: "true"`, which the claim cannot turn
+off. Without them, only `volumeAttributes` count (on a tenant class they are
 required, see below). The chart's admission policy
 requires `csi.retycfs.com/uid` on the claim of a static PV on its classes, so put it on both. Fill in and apply
 [`examples/manifests/static-pv.yaml`](../examples/manifests/static-pv.yaml), with
 `persistentVolumeReclaimPolicy: Retain`: the provisioner
 never deletes volumes it did not create.
+
+**Reserve a static PV for its claim with `spec.claimRef`** (name and namespace). Kubernetes binds a PV without one to
+the first claim that matches it, in any namespace, which then mounts the storage space with the PV's settings and
+identity. When `volumeAttributes` names a claim, the node plugin also checks the binding itself: it reads the claim's
+PV (`spec.volumeName`) and refuses the stage with `FailedPrecondition` unless that PV is one of the volume handle and
+its `claimRef` is that claim (name, namespace and UID). A PV bound to another claim than the one it names is therefore
+never mounted with that claim's settings and identity.
 
 **A static PV of a tenant class needs its own `nodeStageSecretRef`.** kubelet takes the node-stage secret from the PV,
 not from the StorageClass: the provisioner copies it there for the volumes it creates, but a static PV only has what
@@ -135,6 +144,9 @@ lives in the driver's namespace, and the claim in
 tenant identity with no claim (`FailedPrecondition ... names no claim namespace`):
 
 ```yaml
+  claimRef:
+    name: <claim>
+    namespace: <the claim's namespace>
   csi:
     driver: csi.retycfs.com
     volumeHandle: <space ID>
@@ -154,6 +166,13 @@ Every PV of the handle must pass: a global PV written on the same storage space 
 handle with no PV at all is refused too (kubelet only stages a volume that has one). A PV whose class no longer
 exists, or that has none, is not refused. The node plugin needs `get` and `list` on
 PersistentVolumes and `get` on StorageClasses (in the chart's ClusterRole).
+
+**Two PVs on one storage space share one mount per node.** kubelet stages a volume once per node, by volume handle:
+the pods of the second PV get the mount staged for the first, with its settings. The node plugin lets it through when
+both PVs mount the storage space as the same Retyc machine (the same identity Secret, or the driver's own identity for
+both). With different identities, a tenant PV per namespace for instance, it refuses to publish the volume for the
+second claim (`FailedPrecondition ... as another Retyc machine`): its pods would otherwise read and write with the
+first identity's role. Run the pods of the two claims on different nodes, or give both PVs the same identity.
 
 ## VolumeAttributesClass (versioning)
 
@@ -354,10 +373,31 @@ new object is `Blocked`. Delete those PVs (or their claims) to release it.
 ### Admission policy on the identities' Secrets
 
 The `<release>-identity-secrets` policy (`admissionPolicy.enabled`) lets only the enroller's service account create,
-update or delete Secrets of type `csi.retycfs.com/machine-identity` in the driver's namespace, and the enroller write
-no other Secret than `retycfs-identity` and `retycfs-identity-*`. Members of `system:masters` and the namespace
+update or delete Secrets of type `csi.retycfs.com/machine-identity` in the driver's namespace, or any Secret named
+`retycfs-identity` or `retycfs-identity-*` there whatever its type (the identities are found by that name), and the
+enroller write no other Secret than `retycfs-identity` and `retycfs-identity-*`. Members of `system:masters` and the namespace
 controller (deleting a namespace) pass. A cluster administrator outside `system:masters` who must repair a Secret by
-hand disables `admissionPolicy` for the time of the repair. This policy always fails closed.
+hand disables `admissionPolicy` for the time of the repair. This policy always fails closed. To turn off the check of
+the claims' annotations alone, set `admissionPolicy.claims: false`: `admissionPolicy.enabled: false` removes this
+policy too, and with it the only thing that keeps the node plugin's service account from writing an identity.
+
+### Admission policy on the node plugin
+
+The `<release>-node-plugin` policy (`admissionPolicy.enabled`) bounds what the node plugin's service account does with
+its Role in the driver's namespace, where it creates the mount pods and their Secrets. That service account only:
+
+- creates pods named `retycfs-mount-*`, on the node its own pod runs on, without a service account token
+  (`automountServiceAccountToken: false`, the namespace's `default` service account), whose volumes are host paths,
+  emptyDirs and Secrets named `retycfs-mount-*`;
+- updates the metadata of those pods (their finalizer), never their spec, and deletes them;
+- creates, updates and deletes Secrets named `retycfs-mount-*`.
+
+Without it, the token of the node plugin, present on every node, would let whoever takes one node start a privileged
+pod on any other, run a pod as the enroller's or the controller's service account, or overwrite the Secrets of the
+namespace. The node is the one of the token (`authentication.kubernetes.io/node-name`, set by the API server for a
+pod's token); a request without it is not checked on that point. Nobody else is restricted, and the policy always
+fails closed. Do not give rights to the `default` service account of the driver's namespace: the mount pods, which are
+privileged, run as it (without its token).
 
 Examples, with a namespace, its `RetycIdentity`, a claim and two pods: [
 `examples/manifests/tenant.yaml`](../examples/manifests/tenant.yaml).
@@ -445,6 +485,12 @@ The enroller runs one replica, replaced rather than rolled (`Recreate`), non-roo
 keys of the enrollments under way only touch its in-memory `/tmp`. It needs HTTPS to `api.retyc.com` and
 `auth.retyc.com`, like the controller.
 
+Each enrollment awaiting approval keeps a `retyc` process alive in the enroller (about 30 MiB), for as long as its
+request lives. The enroller runs 6 at once (`--max-enrollments`): a `RetycIdentity` beyond that stays `Pending` with
+the message `waiting to enroll` until one is approved, denied, expired or deleted. With more identities to approve at
+the same time, raise both the bound and the memory limit, about 30 MiB each:
+`enroller.extraArgs: ["--max-enrollments=20"]` with `enroller.resources.limits.memory: 768Mi`.
+
 Never mount a `token.json` (from `retyc auth login`) into the driver pods: the CLI would use the token stored in its
 config directory.
 
@@ -455,6 +501,7 @@ config directory.
 | `mount.image.repository` / `tag` / `pullPolicy` | `ghcr.io/retyc/retyc-cli`, the Dockerfile's `RETYC_CLI_VERSION` | image of the mount pods; CI checks it matches the controller's embedded CLI                                                                                                      |
 | `mount.imagePullSecrets`                        | `[]`                                                            | in the driver's namespace                                                                                                                                                        |
 | `mount.resources`                               | 50m and 96Mi requested, 384Mi limit                             | default resources, overridden per claim by the `csi.retycfs.com/mount-*` annotations; raise the memory limit for large trees (see [architecture.md](architecture.md#mount-pods)) |
+| `mount.maxResources`                            | `{}`                                                            | ceilings of the `mount-*` annotations, see below                                                                                                                                 |
 | `mount.drainTimeout`                            | `5m`                                                            | `--drain-timeout`: how long a stopping mount pod may take to send its pending writes; the pod's grace period is 10 s more                                                        |
 | `mount.spoolDir`                                | `/var/lib/retycfs-csi/spool`                                    | host directory of the spools, one subdirectory per volume, files in cleartext until sent                                                                                         |
 | `mount.priorityClassName`                       | `""` (`system-node-critical`)                                   |                                                                                                                                                                                  |
@@ -464,6 +511,16 @@ config directory.
 
 The chart writes these settings into the `<release>-mount-config` ConfigMap (`mount.json`), which the node plugin reads
 at start; a change rolls the node plugin, cuts no mount, and applies to the mount pods created from then on.
+
+**Ceilings of the `mount-*` annotations.** A mount pod runs in the release namespace, outside its claim's
+ResourceQuota and LimitRange, on the node the claim's pods run on and with a critical priority
+(`mount.priorityClassName`): kubelet evicts other pods of the node to admit it. What a claim may ask for is therefore
+capped: `mount.maxResources` (`requests.cpu`, `requests.memory`, `limits.cpu`, `limits.memory`), each ceiling left out
+keeping the driver's own: `2` CPU and `4Gi` requested, `8Gi` of memory limit, no ceiling on the CPU limit. The
+admission policy refuses a claim whose annotation is above its ceiling. For a claim admitted before, or without the
+policy, the driver lowers the value to the ceiling when it builds the mount pod and records a `MountResourcesCapped`
+event on the claim. The ceilings bound each mount pod, not their number: on a cluster open to tenants, also consider a
+lower `mount.priorityClassName`, or a ResourceQuota on the release namespace.
 
 ### Cache
 
@@ -493,6 +550,7 @@ A complete Redis setup (subchart, high confidentiality, sizing, or your own Redi
 | Value                           | Default | Description                                                                         |
 |---------------------------------|---------|-------------------------------------------------------------------------------------|
 | `admissionPolicy.enabled`       | `true`  | `ValidatingAdmissionPolicy` and binding on the claims of the chart's StorageClasses |
+| `admissionPolicy.claims`        | `true`  | `false` drops the claims' policy alone: the identities' Secrets stay guarded        |
 | `admissionPolicy.failurePolicy` | `Fail`  | `Fail` or `Ignore`: what the API server does when the policy cannot be evaluated    |
 
 The policy refuses, with the reason, a claim without `csi.retycfs.com/uid`, an update that removes it, and any
@@ -512,6 +570,7 @@ invalid claim at `CreateVolume` (`InvalidArgument`) or at stage.
 | `controller.replicas`                                  | `1`         | above 1, `--leader-election` is added to csi-provisioner and csi-resizer (with a Role on leases): one replica works, the others wait |
 | `controller.affinity` / `topologySpreadConstraints`    | `{}` / `[]` | spread the replicas (an anti-affinity example is in `values.yaml`)                                                                   |
 | `controller.extraEnv` / `extraVolumes` / `hostAliases` |             | egress proxy, private CA bundle, extra hosts                                                                                         |
+| `controller.podSecurityContext` / `securityContext`    | non-root    | user 65532 with `fsGroup`, no capability, read-only root filesystem; `null` goes back to root                                          |
 
 ### Namespace
 
@@ -541,6 +600,7 @@ account's keys, and `kube-system` usually has many other readers (NOTES warns).
 | `--identity-dir`            | `/var/run/retycfs-csi/identity`             | where the cluster-wide identity's Secret is mounted (optional volume), read at each use            |
 | `--default-organization-id` |                                             | organization of the `RetycIdentity` without `spec.organizationID` (enroller mode)                  |
 | `--cluster-name`            | `kubernetes`                                | prefix of the machines' display name (enroller mode)                                               |
+| `--max-enrollments`         | `6`                                         | enrollments run at once, the others wait (enroller mode)                                           |
 
 `klog` flags (`-v`, `--logtostderr`, ...) are accepted as well. The three modes need an in-cluster Kubernetes client:
 the
@@ -556,6 +616,7 @@ Written by the chart from the `mount.*` and `cache.*` values. Unknown keys fail 
 | `cliVersion`                                                                                     | the image tag                     | version recorded on the pods, compared for `retycfs_csi_mount_pod_outdated` |
 | `imagePullPolicy`, `imagePullSecrets`, `extraEnv`, `hostAliases`, `hostPID`, `priorityClassName` |                                   | copied into every mount pod                                                 |
 | `resources`                                                                                      | 50m / 96Mi requested, 384Mi limit | default resources of the mount container                                    |
+| `maxResources`                                                                                   | 2 / 4Gi requested, 8Gi limit      | ceilings of the claims' `mount-*` annotations                               |
 | `kubeletDir`                                                                                     | `/var/lib/kubelet`                | staging paths must be under `<kubeletDir>/plugins`                          |
 | `spoolDir`                                                                                       | `/var/lib/retycfs-csi/spool`      |                                                                             |
 | `drainTimeout`                                                                                   | `5m`                              | Go duration                                                                 |

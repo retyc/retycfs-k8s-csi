@@ -12,6 +12,7 @@ func TestParseConfig(t *testing.T) {
 		"extraEnv": [{"name": "RETYC_INSECURE", "value": "true"}],
 		"hostAliases": [{"ip": "192.168.121.1", "hostnames": ["api.example"]}],
 		"resources": {"requests": {"memory": "256Mi"}, "limits": {"memory": "512Mi"}},
+		"maxResources": {"requests": {"cpu": "1"}},
 		"drainTimeout": "2m", "kubeletDir": "/k", "spoolDir": "/s",
 		"redis": {"url": "redis://r:6379/0", "highConfidentiality": true}
 	}`))
@@ -20,7 +21,8 @@ func TestParseConfig(t *testing.T) {
 	}
 	if cfg.Image != "retyc-cli:retycfs-v1.4.0" || cfg.ImagePullPolicy != "IfNotPresent" ||
 		len(cfg.ImagePullSecrets) != 1 || len(cfg.ExtraEnv) != 1 || len(cfg.HostAliases) != 1 ||
-		cfg.Resources.Limits.Memory().String() != "512Mi" || cfg.DrainTimeout != 2*time.Minute ||
+		cfg.Resources.Limits.Memory().String() != "512Mi" || cfg.MaxResources.Requests.Cpu().String() != "1" ||
+		cfg.DrainTimeout != 2*time.Minute ||
 		cfg.KubeletDir != "/k" || cfg.SpoolRoot != "/s" {
 		t.Errorf("config = %+v", cfg)
 	}

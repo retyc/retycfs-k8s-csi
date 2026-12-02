@@ -132,7 +132,8 @@ only with a cluster-wide identity.
 
 {{/*
 Volume and mount of the cluster-wide identity: optional, it exists once enrolled; the kubelet
-refreshes it in place when approved. The driver runs as root and reads it at each use.
+refreshes it in place when approved. The driver reads it at each use: as root in the node plugin,
+through the pod's fsGroup in the controller (kubelet then makes the files group-readable, 0440).
 */}}
 {{- define "retycfs-csi.identityVolume" -}}
 - name: identity
@@ -219,4 +220,19 @@ Service of the Redis subchart, as the CloudPirates chart names it (cloudpirates.
 {{- end }}
 {{- end }}
 {{- printf "%s.%s.svc" $name (($r.namespaceOverride | default .Release.Namespace)) }}
+{{- end }}
+
+{{/*
+Ceilings of what a claim's csi.retycfs.com/mount-* annotations may give its mount pod, as JSON:
+`mount.maxResources` over the driver's own defaults (internal/mountpod: DefaultMaxResources, to keep
+in step). Quantities as strings, whatever their YAML type.
+*/}}
+{{- define "retycfs-csi.mountMaxResources" -}}
+{{- $max := dict "requests" (dict "cpu" "2" "memory" "4Gi") "limits" (dict "memory" "8Gi") }}
+{{- range $list := list "requests" "limits" }}
+{{- range $name, $q := (get ($.Values.mount.maxResources | default dict) $list | default dict) }}
+{{- $_ := set (get $max $list) $name ($q | toString) }}
+{{- end }}
+{{- end }}
+{{- $max | toJson }}
 {{- end }}

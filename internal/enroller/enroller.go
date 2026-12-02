@@ -37,8 +37,14 @@ const AnnotationRetry = "csi.retycfs.com/retry"
 
 // Defaults of the Enroller's tunables.
 const (
-	DefaultMaxAttempts  = 4
-	DefaultAuthInterval = 5 * time.Minute
+	DefaultMaxAttempts = 4
+	// DefaultMaxEnrollments bounds the enrollments under way at once. Each one keeps a `retyc
+	// machine enroll` process alive for as long as its request waits for an administrator (up to
+	// 15 minutes, DefaultMaxAttempts times): without a bound, enough RetycIdentities awaiting
+	// approval at once take the enroller past its memory limit, and it restarts into the same
+	// state. About 30 MiB a process, for the chart's limit of 256 MiB.
+	DefaultMaxEnrollments = 6
+	DefaultAuthInterval   = 5 * time.Minute
 	// DefaultRefusedAuthInterval is how often a refused machine is checked again: enabled again in
 	// Retyc, it is seen Active within that delay, and the node plugins try its volumes again.
 	DefaultRefusedAuthInterval = 30 * time.Second
@@ -76,8 +82,11 @@ type Enroller struct {
 	// TempDir holds the enrollments' working directories ("" for os.TempDir()).
 	TempDir string
 
-	MaxAttempts  int
-	AuthInterval time.Duration
+	MaxAttempts int
+	// MaxEnrollments is how many enrollments run at once (DefaultMaxEnrollments when zero); the
+	// others wait for one to end, their RetycIdentity Pending.
+	MaxEnrollments int
+	AuthInterval   time.Duration
 	// RefusedAuthInterval replaces AuthInterval while the machine is refused.
 	RefusedAuthInterval time.Duration
 	SweepInterval       time.Duration
@@ -98,6 +107,9 @@ type Enroller struct {
 	keptDirs map[types.UID]string
 	wg       sync.WaitGroup
 	stopped  bool
+	// slots holds one token per enrollment under way (see acquireSlot).
+	slotsOnce sync.Once
+	slots     chan struct{}
 }
 
 func (e *Enroller) now() time.Time {
@@ -106,6 +118,34 @@ func (e *Enroller) now() time.Time {
 	}
 
 	return time.Now()
+}
+
+// acquireSlot takes one of the MaxEnrollments slots, waiting for one while ctx lives: waiting is
+// called once, before it blocks. It returns the function that frees the slot, or false when ctx
+// ended first (the RetycIdentity deleted, the enroller stopping).
+func (e *Enroller) acquireSlot(ctx context.Context, waiting func()) (release func(), ok bool) {
+	e.slotsOnce.Do(func() {
+		n := e.MaxEnrollments
+		if n <= 0 {
+			n = DefaultMaxEnrollments
+		}
+		e.slots = make(chan struct{}, n)
+	})
+	release = func() { <-e.slots }
+	select {
+	case e.slots <- struct{}{}:
+		return release, true
+	default:
+	}
+	if waiting != nil {
+		waiting()
+	}
+	select {
+	case e.slots <- struct{}{}:
+		return release, true
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 func (e *Enroller) maxAttempts() int32 {
@@ -457,6 +497,22 @@ func (p *pass) enroll(ctx context.Context, w *worker, org, nsUID, clusterUID str
 
 		return result{}
 	}
+	release, ok := e.acquireSlot(enrollCtx, func() {
+		p.setEnrolled(PhasePending, ReasonPending, fmt.Sprintf("waiting to enroll: %d enrollments are under way, "+
+			"the most the enroller runs at once (--max-enrollments)", cap(e.slots)))
+		if err := p.writeStatus(ctx); err != nil {
+			klog.Errorf("enroller: writing the status of %s/%s: %v", ri.Namespace, ri.Name, err)
+		}
+		klog.Infof("enroller: %s/%s: waiting for one of the %d enrollments under way to end", ri.Namespace, ri.Name,
+			cap(e.slots))
+	})
+	if !ok {
+		klog.Infof("enroller: %s/%s: enrollment not started, interrupted while waiting for its turn", ri.Namespace,
+			ri.Name)
+
+		return result{}
+	}
+	defer release()
 	var last retycclient.EnrollEvent
 	var saveErr error
 	err := e.Retyc.Enroll(enrollCtx, params, func(ev retycclient.EnrollEvent) {

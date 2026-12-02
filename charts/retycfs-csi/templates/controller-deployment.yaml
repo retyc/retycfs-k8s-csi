@@ -1,3 +1,7 @@
+# Controller: csi-provisioner, csi-resizer and the driver, which runs the retyc CLI as the
+# identities. Non-root with a read-only root filesystem by default (controller.podSecurityContext,
+# controller.securityContext): the three containers share the socket's emptyDir, and the CLI only
+# writes in HOME and its 0700 temporary directories, both on the in-memory /tmp.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -40,6 +44,10 @@ spec:
       hostAliases:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.controller.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: csi-provisioner
           image: "{{ .Values.controller.provisioner.image.repository }}:{{ .Values.controller.provisioner.image.tag }}"
@@ -57,6 +65,10 @@ spec:
             {{- end }}
           resources:
             {{- toYaml .Values.controller.provisioner.resources | nindent 12 }}
+          {{- with .Values.controller.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
@@ -76,6 +88,10 @@ spec:
             {{- end }}
           resources:
             {{- toYaml .Values.controller.resizer.resources | nindent 12 }}
+          {{- with .Values.controller.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
@@ -106,8 +122,15 @@ spec:
             {{- toYaml .Values.probes.readiness | nindent 12 }}
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
-          {{- with .Values.controller.extraEnv }}
           env:
+            # The CLI's home (its configuration and state), in memory: the root filesystem is read-only.
+            - name: HOME
+              value: /tmp
+            {{- with .Values.controller.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.controller.securityContext }}
+          securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           volumeMounts:

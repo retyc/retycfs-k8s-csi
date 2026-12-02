@@ -694,6 +694,83 @@ func TestRunConcurrentAndInterrupt(t *testing.T) {
 	}
 }
 
+// No more than MaxEnrollments enrollments run at once: the next one waits, its RetycIdentity
+// Pending with the reason, and starts when one ends. Deleting a waiting RetycIdentity frees it.
+func TestMaxEnrollments(t *testing.T) {
+	v := newEnv(t, nil, identityObj(tenantNS, ObjectName, "ri-1", map[string]any{"organizationID": org}))
+	b := &blockingRetyc{interrupted: make(chan struct{})}
+	v.e.Retyc = b
+	v.e.MaxEnrollments = 1
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error)
+	go func() { done <- v.e.Run(ctx) }()
+
+	// The tenant's enrollment holds the only slot.
+	waitFor(t, func() bool { return v.status(t, tenantNS).Status.EnrollmentID == "enr-1" })
+	cluster := identityObj(driverNS, ObjectName, "ri-c", map[string]any{"organizationID": org})
+	if _, err := v.e.resource(driverNS).Create(ctx, cluster, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return strings.Contains(v.status(t, driverNS).Status.Message, "waiting to enroll") })
+	if st := v.status(t, driverNS).Status; st.Phase != PhasePending || st.EnrollmentID != "" {
+		t.Fatalf("waiting identity: %+v", st)
+	}
+	// The tenant's ends (its RetycIdentity is deleted): the cluster's starts, and is approved.
+	u, err := v.e.resource(tenantNS).Get(ctx, ObjectName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := metav1.Now()
+	u.SetDeletionTimestamp(&now)
+	if _, err := v.e.resource(tenantNS).Update(ctx, u, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return v.status(t, driverNS).Status.Phase == PhaseApproved })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAcquireSlot(t *testing.T) {
+	e := &Enroller{MaxEnrollments: 2}
+	ctx := context.Background()
+	first, ok := e.acquireSlot(ctx, func() { t.Error("waited for a free slot") })
+	second, ok2 := e.acquireSlot(ctx, func() { t.Error("waited for a free slot") })
+	if !ok || !ok2 {
+		t.Fatal("free slots not acquired")
+	}
+	// Full: a third waits, and gives up with its context.
+	gone, cancel := context.WithCancel(ctx)
+	waiting := make(chan struct{})
+	result := make(chan bool)
+	go func() {
+		_, ok := e.acquireSlot(gone, func() { close(waiting) })
+		result <- ok
+	}()
+	<-waiting
+	cancel()
+	if <-result {
+		t.Fatal("acquired a slot after its context ended")
+	}
+	// A slot freed goes to the one waiting.
+	go func() {
+		release, ok := e.acquireSlot(ctx, nil)
+		if ok {
+			release()
+		}
+		result <- ok
+	}()
+	first()
+	if !<-result {
+		t.Fatal("the freed slot was not acquired")
+	}
+	second()
+	if len(e.slots) != 0 {
+		t.Fatalf("slots in use = %d", len(e.slots))
+	}
+}
+
 // A mount pod that exits with 77 has its machine checked at once, not at the next AuthInterval:
 // Active goes false within RefusedAuthInterval of the last check.
 func TestMountPodRefusedChecksAtOnce(t *testing.T) {

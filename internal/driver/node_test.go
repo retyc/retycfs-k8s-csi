@@ -253,15 +253,18 @@ func newNodeEnvWith(t *testing.T, configure func(*mountpod.Config)) *nodeEnv {
 	return e
 }
 
-// volume creates the volume's PV, without a class: kubelet only stages a volume that has a PV,
-// and the driver checks it before using its own identity.
+// volume creates the volume's PV, without a class, bound to the claim of e.claim: kubelet only
+// stages a volume that has a PV, and the driver checks it before using its own identity.
 func (e *nodeEnv) volume() {
 	e.t.Helper()
 	pv := &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "pv-data"},
-		Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{
-			CSI: &corev1.CSIPersistentVolumeSource{Driver: DriverName, VolumeHandle: testVolume},
-		}},
+		Spec: corev1.PersistentVolumeSpec{
+			ClaimRef: &corev1.ObjectReference{Namespace: "team", Name: "data", UID: "pvc-uid"},
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{Driver: DriverName, VolumeHandle: testVolume},
+			},
+		},
 	}
 	_, err := e.kube.CoreV1().PersistentVolumes().Create(context.Background(), pv, metav1.CreateOptions{})
 	if err != nil && !apierrors.IsAlreadyExists(err) {
@@ -271,9 +274,10 @@ func (e *nodeEnv) volume() {
 
 func (e *nodeEnv) claim(annotations map[string]string) {
 	e.t.Helper()
-	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
-		Name: "data", Namespace: "team", UID: "pvc-uid", Annotations: annotations,
-	}}
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "team", UID: "pvc-uid", Annotations: annotations},
+		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-data"},
+	}
 	ctx := context.Background()
 	e.volume()
 	if _, err := e.kube.CoreV1().PersistentVolumeClaims("team").Update(ctx, pvc, metav1.UpdateOptions{}); err == nil {
@@ -495,6 +499,26 @@ func TestNodeStageRequiresUID(t *testing.T) {
 	}
 }
 
+// Resources asked above the driver's ceilings: the mount pod gets the ceilings, and the claim an event.
+func TestNodeStageCapsResources(t *testing.T) {
+	e := newNodeEnv(t)
+	e.claim(map[string]string{
+		AnnotationUID: "1000", AnnotationMountMemoryRequest: "60Gi", AnnotationMountMemoryLimit: "60Gi",
+		AnnotationMountCPURequest: "100m",
+	})
+	if c := e.stage(e.stageRequest(nil)); c != codes.Aborted {
+		t.Fatalf("stage = %v, want Aborted (pod starting)", c)
+	}
+	r := e.pod().Spec.Containers[0].Resources
+	if r.Requests.Memory().String() != "4Gi" || r.Limits.Memory().String() != "8Gi" ||
+		r.Requests.Cpu().String() != "100m" {
+		t.Fatalf("resources = %v", r)
+	}
+	if !e.hasEvent(reasonCapped, "memory request 60Gi lowered to 4Gi, memory limit 60Gi lowered to 8Gi") {
+		t.Fatalf("events = %q", e.eventList())
+	}
+}
+
 func TestNodeStageConfigAndReadiness(t *testing.T) {
 	e := newNodeEnv(t)
 	e.claim(map[string]string{
@@ -566,6 +590,29 @@ func TestNodeStageStaticPV(t *testing.T) {
 	args := strings.Join(e.pod().Spec.Containers[0].Args, " ")
 	if !strings.Contains(args, "--uid=7") || !strings.Contains(args, "--unsafe-write") {
 		t.Fatalf("args = %q", args)
+	}
+
+	// Read-only on the PV is not relaxed by the claim; the claim may still ask for it alone.
+	for _, tc := range []struct {
+		pv, claim string
+		want      bool
+	}{{"true", "false", true}, {"true", "", true}, {"false", "true", true}, {"", "true", true}, {"false", "", false}} {
+		e := newNodeEnv(t)
+		req := e.stageRequest(nil)
+		annotations := map[string]string{AnnotationUID: "7"}
+		if tc.pv != "" {
+			req.VolumeContext[AnnotationReadOnly] = tc.pv
+		}
+		if tc.claim != "" {
+			annotations[AnnotationReadOnly] = tc.claim
+		}
+		e.claim(annotations)
+		if c := e.stage(req); c != codes.Aborted {
+			t.Fatalf("stage = %v", c)
+		}
+		if got := slices.Contains(e.pod().Spec.Containers[0].Args, "--read-only"); got != tc.want {
+			t.Fatalf("PV read-only %q, claim %q: --read-only = %t, want %t", tc.pv, tc.claim, got, tc.want)
+		}
 	}
 
 	// Without a claim: the attributes alone, and the default identity.

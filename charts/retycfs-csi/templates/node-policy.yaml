@@ -1,0 +1,105 @@
+{{- /*
+Bounds what the node plugin's service account does with its rights in the driver's namespace. Its
+Role lets it create, patch and delete pods and Secrets there, for the mount pods, and RBAC cannot
+say "these pods only": its token, present on every node, would otherwise let whoever takes one node
+start a privileged pod on any other one (the control plane included: the namespace admits
+privileged pods), run a pod as the enroller's or the controller's service account, change the image
+of their pods, or overwrite any Secret of the namespace.
+
+With this policy, that service account only:
+- creates pods named retycfs-mount-*, on the node its own pod runs on, without a service account
+  token, and whose volumes are hostPaths, emptyDirs and its own retycfs-mount-* Secrets;
+- updates the metadata of those pods (their finalizer), never their spec;
+- deletes those pods;
+- creates, updates and deletes Secrets named retycfs-mount-*.
+
+The node is the one of the request's token (authentication.kubernetes.io/node-name, which the API
+server sets from a pod-bound token since Kubernetes 1.32); a request without it is not checked on
+that point. The image and the host paths are not checked: on its own node, whoever holds the token
+is root already.
+
+Only that service account is matched: nobody else is restricted. Always Fail: a policy that cannot
+be evaluated must not open the namespace.
+*/ -}}
+{{- if .Values.admissionPolicy.enabled }}
+{{- $name := printf "%s-node-plugin" (include "retycfs-csi.fullname" .) }}
+{{- $node := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "retycfs-csi.node.serviceAccountName" .) }}
+{{- $prefix := "retycfs-mount-" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "retycfs-csi.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+    resourceRules:
+      # The main resources only: the node plugin has no right on their subresources.
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["pods", "secrets"]
+  matchConditions:
+    - name: node-plugin
+      expression: "request.userInfo.username == '{{ $node }}'"
+  variables:
+    # A DELETE has no object: the pod or Secret is the one being deleted.
+    - name: target
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+    - name: pod
+      expression: "request.resource.resource == 'pods'"
+    - name: creatingPod
+      expression: "variables.pod && request.operation == 'CREATE'"
+    # The node of the token's pod, "" when the token carries none.
+    - name: tokenNode
+      expression: >-
+        has(request.userInfo.extra) && 'authentication.kubernetes.io/node-name' in request.userInfo.extra
+        && request.userInfo.extra['authentication.kubernetes.io/node-name'].size() > 0
+        ? request.userInfo.extra['authentication.kubernetes.io/node-name'][0] : ''
+  validations:
+    - expression: "variables.target.metadata.name.startsWith('{{ $prefix }}')"
+      messageExpression: >-
+        'the node plugin ({{ $node }}) only writes the mount pods and their Secrets ({{ $prefix }}*), not '
+        + variables.target.metadata.name
+      message: "the node plugin only writes the mount pods and their Secrets ({{ $prefix }}*)"
+      reason: Forbidden
+    - expression: >-
+        !variables.creatingPod || variables.tokenNode == ''
+        || (has(object.spec.nodeName) && object.spec.nodeName == variables.tokenNode)
+      messageExpression: >-
+        'the node plugin of node ' + variables.tokenNode + ' only creates mount pods on that node'
+      message: "the node plugin only creates mount pods on its own node"
+      reason: Forbidden
+    - expression: >-
+        !variables.creatingPod
+        || ((!has(object.spec.serviceAccountName) || object.spec.serviceAccountName in ['', 'default'])
+            && has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken)
+      message: >-
+        a mount pod runs as the namespace's default service account, without its token
+        (automountServiceAccountToken: false)
+      reason: Forbidden
+    - expression: >-
+        !variables.creatingPod || !has(object.spec.volumes)
+        || object.spec.volumes.all(v, has(v.hostPath) || has(v.emptyDir)
+            || (has(v.secret) && has(v.secret.secretName) && v.secret.secretName.startsWith('{{ $prefix }}')))
+      message: "a mount pod only mounts host paths, emptyDirs and its own Secret ({{ $prefix }}*)"
+      reason: Forbidden
+    - expression: >-
+        !variables.pod || request.operation != 'UPDATE' || object.spec == oldObject.spec
+      message: "the node plugin only updates the metadata of a mount pod, not its spec"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "retycfs-csi.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+{{- end }}

@@ -86,6 +86,8 @@
       "properties": {
         "replicas": { "type": "integer", "minimum": 0 },
         "hostAliases": { "type": "array", "items": { "type": "object" } },
+        "podSecurityContext": { "type": "object" },
+        "securityContext": { "type": "object" },
         "extraArgs": { "type": "array", "items": { "type": "string" } },
         "extraEnv": { "type": "array", "items": { "type": "object" } },
         "extraVolumes": { "type": "array", "items": { "type": "object" } },
@@ -168,6 +170,14 @@
         "hostAliases": { "type": "array", "items": { "type": "object" } },
         "hostPID": { "type": "boolean" },
         "resources": { "type": "object" },
+        "maxResources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": { "$ref": "#/$defs/cpuMemory" },
+            "limits": { "$ref": "#/$defs/cpuMemory" }
+          }
+        },
         "drainTimeout": { "type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" },
         "priorityClassName": { "type": "string" },
         "spoolDir": { "type": "string", "pattern": "^/" }
@@ -210,12 +220,21 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
+        "claims": { "type": "boolean" },
         "failurePolicy": { "type": "string", "enum": ["Fail", "Ignore"] }
       }
     },
     "redis": { "type": "object", "description": "Values of the CloudPirates Redis subchart, checked by its own schema." }
   },
   "$defs": {
+    "cpuMemory": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu": { "type": ["string", "number"] },
+        "memory": { "type": ["string", "number"] }
+      }
+    },
     "serviceAccount": {
       "type": "object",
       "properties": {

@@ -8,7 +8,7 @@ Not covered (documented in values.yaml): a claim that receives one of these clas
 cluster default (retroactive assignment), and the claim of a static PV on another class.
 */ -}}
 {{- $classes := include "retycfs-csi.storageClassNames" . | fromJsonArray }}
-{{- if and .Values.admissionPolicy.enabled $classes }}
+{{- if and .Values.admissionPolicy.enabled .Values.admissionPolicy.claims $classes }}
 {{- $name := printf "%s-pvc-annotations" (include "retycfs-csi.fullname" .) }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -99,9 +99,20 @@ spec:
         'annotation csi.retycfs.com/local-file = "' + variables.ann['csi.retycfs.com/local-file'] + '": "none" cannot be combined with patterns'
       message: 'annotation csi.retycfs.com/local-file: "none" cannot be combined with patterns'
       reason: Invalid
-    # resource.ParseQuantity, and strictly positive.
-    {{- range list "mount-cpu-request" "mount-cpu-limit" "mount-memory-request" "mount-memory-limit" }}
-    {{- $k := printf "csi.retycfs.com/%s" . }}
+    # At most 10 entries (maxInitialMembers); the driver checks each one at CreateVolume.
+    - expression: >-
+        !('csi.retycfs.com/initial-members' in variables.changed)
+        || variables.ann['csi.retycfs.com/initial-members'].split(',').size() <= 10
+      message: >-
+        annotation csi.retycfs.com/initial-members: at most 10 entries, add the others in Retyc
+        (`retyc space user add`)
+      reason: Invalid
+    # resource.ParseQuantity, strictly positive, and no more than the driver's ceiling
+    # (mount.maxResources): above it the mount pod would get the ceiling, with an event on the claim.
+    {{- $max := include "retycfs-csi.mountMaxResources" . | fromJson }}
+    {{- range $ann, $where := dict "mount-cpu-request" (list "requests" "cpu") "mount-cpu-limit" (list "limits" "cpu") "mount-memory-request" (list "requests" "memory") "mount-memory-limit" (list "limits" "memory") }}
+    {{- $k := printf "csi.retycfs.com/%s" $ann }}
+    {{- $ceiling := get (get $max (index $where 0)) (index $where 1) }}
     - expression: >-
         !('{{ $k }}' in variables.changed)
         || (isQuantity(variables.ann['{{ $k }}']) && quantity(variables.ann['{{ $k }}']).isGreaterThan(quantity('0')))
@@ -109,6 +120,15 @@ spec:
         'annotation {{ $k }} = "' + variables.ann['{{ $k }}'] + '": want a positive Kubernetes quantity (100m, 512Mi)'
       message: "annotation {{ $k }}: want a positive Kubernetes quantity (100m, 512Mi)"
       reason: Invalid
+    {{- if $ceiling }}
+    - expression: >-
+        !('{{ $k }}' in variables.changed) || !isQuantity(variables.ann['{{ $k }}'])
+        || !quantity(variables.ann['{{ $k }}']).isGreaterThan(quantity('{{ $ceiling }}'))
+      messageExpression: >-
+        'annotation {{ $k }} = "' + variables.ann['{{ $k }}'] + '": at most {{ $ceiling }} (mount.maxResources of the chart)'
+      message: "annotation {{ $k }}: at most {{ $ceiling }} (mount.maxResources of the chart)"
+      reason: Invalid
+    {{- end }}
     {{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1

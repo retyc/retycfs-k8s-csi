@@ -193,17 +193,48 @@ func configHash(spec *Spec, resources corev1.ResourceRequirements, image string)
 	return hex.EncodeToString(sum[:16])
 }
 
-// resources merges the spec's requests and limits over the configured ones. A request above its
-// limit is lowered to the limit when it is a default: an annotation that lowers a limit alone wins.
-// Both set by the spec, the API server refuses the pod and Ensure reports it.
+// Capped returns r, the resources a claim asks for its mount pod, with every request and limit above
+// its ceiling (Config.MaxResources) lowered to it, and what was lowered, for the caller to report
+// ("memory request 60Gi lowered to 4Gi"). The configured defaults (Config.Resources) are the
+// administrator's and have no ceiling.
+func (m *Manager) Capped(r corev1.ResourceRequirements) (corev1.ResourceRequirements, []string) {
+	out := corev1.ResourceRequirements{Requests: corev1.ResourceList{}, Limits: corev1.ResourceList{}}
+	var lowered []string
+	for _, l := range []struct {
+		kind         string
+		in, max, out corev1.ResourceList
+	}{
+		{"request", r.Requests, m.cfg.MaxResources.Requests, out.Requests},
+		{"limit", r.Limits, m.cfg.MaxResources.Limits, out.Limits},
+	} {
+		for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+			q, ok := l.in[name]
+			if !ok {
+				continue
+			}
+			if ceiling, capped := l.max[name]; capped && q.Cmp(ceiling) > 0 {
+				lowered = append(lowered, fmt.Sprintf("%s %s %s lowered to %s", name, l.kind, q.String(), ceiling.String()))
+				q = ceiling
+			}
+			l.out[name] = q.DeepCopy()
+		}
+	}
+
+	return out, lowered
+}
+
+// resources merges the spec's requests and limits, capped (see Capped), over the configured ones. A
+// request above its limit is lowered to the limit when it is a default: an annotation that lowers a
+// limit alone wins. Both set by the spec, the API server refuses the pod and Ensure reports it.
 func (m *Manager) resources(spec *Spec) corev1.ResourceRequirements {
 	out := corev1.ResourceRequirements{Requests: corev1.ResourceList{}, Limits: corev1.ResourceList{}}
-	for _, l := range []corev1.ResourceList{m.cfg.Resources.Requests, spec.Resources.Requests} {
+	asked, _ := m.Capped(spec.Resources)
+	for _, l := range []corev1.ResourceList{m.cfg.Resources.Requests, asked.Requests} {
 		for name, q := range l {
 			out.Requests[name] = q.DeepCopy()
 		}
 	}
-	for _, l := range []corev1.ResourceList{m.cfg.Resources.Limits, spec.Resources.Limits} {
+	for _, l := range []corev1.ResourceList{m.cfg.Resources.Limits, asked.Limits} {
 		for name, q := range l {
 			out.Limits[name] = q.DeepCopy()
 		}
