@@ -12,6 +12,7 @@ Let through: system:masters (break-glass, the identity of a cluster's admin cert
 deletions of the namespace controller (a namespace being deleted would otherwise never end). An
 administrator outside system:masters disables admissionPolicy to repair a Secret by hand.
 Always Fail: a policy that cannot be evaluated must not open the keys.
+Not tied to admissionPolicy.claims: turning the claims' policy off leaves this one in place.
 */ -}}
 {{- if .Values.admissionPolicy.enabled }}
 {{- $name := printf "%s-identity-secrets" (include "retycfs-csi.fullname" .) }}

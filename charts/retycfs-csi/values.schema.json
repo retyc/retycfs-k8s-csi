@@ -218,6 +218,7 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
+        "claims": { "type": "boolean" },
         "failurePolicy": { "type": "string", "enum": ["Fail", "Ignore"] }
       }
     },

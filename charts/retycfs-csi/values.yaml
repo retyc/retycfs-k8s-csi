@@ -433,8 +433,13 @@ cache:
 # Secret than `retycfs-identity` and `retycfs-identity-*` of that type. Members of
 # system:masters are let through (break-glass).
 admissionPolicy:
-  # -- Create the policies and their bindings.
+  # -- Create the policies and their bindings. `false` removes both, the guard of the identities'
+  # Secrets included: to drop the claims' policy alone, set `claims: false` instead.
   enabled: true
+  # -- Create the policy on the claims' annotations. `false` keeps the policy on the identities'
+  # Secrets, which only `enabled: false` removes; the driver still refuses an invalid claim, at
+  # CreateVolume or at stage.
+  claims: true
   # -- `Fail` or `Ignore`: what the API server does with a request when the policy cannot be
   # evaluated (a CEL error, a missing parameter). The reach is small either way: only the CREATE and
   # UPDATE of the claims of this release's StorageClasses are matched, never other storage. But

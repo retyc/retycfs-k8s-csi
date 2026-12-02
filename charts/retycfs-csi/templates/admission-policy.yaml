@@ -8,7 +8,7 @@ Not covered (documented in values.yaml): a claim that receives one of these clas
 cluster default (retroactive assignment), and the claim of a static PV on another class.
 */ -}}
 {{- $classes := include "retycfs-csi.storageClassNames" . | fromJsonArray }}
-{{- if and .Values.admissionPolicy.enabled $classes }}
+{{- if and .Values.admissionPolicy.enabled .Values.admissionPolicy.claims $classes }}
 {{- $name := printf "%s-pvc-annotations" (include "retycfs-csi.fullname" .) }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy

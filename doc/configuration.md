@@ -377,7 +377,9 @@ update or delete Secrets of type `csi.retycfs.com/machine-identity` in the drive
 `retycfs-identity` or `retycfs-identity-*` there whatever its type (the identities are found by that name), and the
 enroller write no other Secret than `retycfs-identity` and `retycfs-identity-*`. Members of `system:masters` and the namespace
 controller (deleting a namespace) pass. A cluster administrator outside `system:masters` who must repair a Secret by
-hand disables `admissionPolicy` for the time of the repair. This policy always fails closed.
+hand disables `admissionPolicy` for the time of the repair. This policy always fails closed. To turn off the check of
+the claims' annotations alone, set `admissionPolicy.claims: false`: `admissionPolicy.enabled: false` removes this
+policy too, and with it the only thing that keeps the node plugin's service account from writing an identity.
 
 Examples, with a namespace, its `RetycIdentity`, a claim and two pods: [
 `examples/manifests/tenant.yaml`](../examples/manifests/tenant.yaml).
@@ -524,6 +526,7 @@ A complete Redis setup (subchart, high confidentiality, sizing, or your own Redi
 | Value                           | Default | Description                                                                         |
 |---------------------------------|---------|-------------------------------------------------------------------------------------|
 | `admissionPolicy.enabled`       | `true`  | `ValidatingAdmissionPolicy` and binding on the claims of the chart's StorageClasses |
+| `admissionPolicy.claims`        | `true`  | `false` drops the claims' policy alone: the identities' Secrets stay guarded        |
 | `admissionPolicy.failurePolicy` | `Fail`  | `Fail` or `Ignore`: what the API server does when the policy cannot be evaluated    |
 
 The policy refuses, with the reason, a claim without `csi.retycfs.com/uid`, an update that removes it, and any

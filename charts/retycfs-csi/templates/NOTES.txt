@@ -62,7 +62,7 @@ StorageClasses:
 
 A ReadWriteMany claim on one of them is a Retyc storage space shared by every pod that mounts it. The claim needs the
 csi.retycfs.com/uid annotation: every file belongs to that UID, and only pods running as it can write.
-{{- if and .Values.admissionPolicy.enabled $classes }}
+{{- if and .Values.admissionPolicy.enabled .Values.admissionPolicy.claims $classes }}
 The ValidatingAdmissionPolicy {{ include "retycfs-csi.fullname" . }}-pvc-annotations checks the csi.retycfs.com/* annotations.
 For a StatefulSet, put csi.retycfs.com/uid in its volumeClaimTemplates: otherwise every claim it creates is refused, and
 the StatefulSet controller retries in a loop.

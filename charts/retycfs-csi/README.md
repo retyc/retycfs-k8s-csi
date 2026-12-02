@@ -117,6 +117,7 @@ StatefulSet's pods stay `Pending` and its events repeat the refusal.
 | `cache.redis.external.url` | `""` | URL of your own Redis (7.4+, standalone), stored in a Secret by the chart |
 | `cache.redis.external.existingSecret` / `existingSecretKey` | `""` / `RETYC_CACHE_REDIS_URL` | Existing Secret holding the URL instead |
 | `admissionPolicy.enabled` | `true` | `ValidatingAdmissionPolicy` on the annotations of the claims of the chart's StorageClasses, and on the identities' Secrets (type `csi.retycfs.com/machine-identity`) of the release namespace |
+| `admissionPolicy.claims` | `true` | `false` drops the claims' policy alone and keeps the one on the identities' Secrets, which only `admissionPolicy.enabled: false` removes |
 | `admissionPolicy.failurePolicy` | `Fail` | `Fail` or `Ignore` when the claims policy cannot be evaluated; only the claims of the chart's classes are matched. The Secrets policy always fails closed |
 | `redis.*` | see values | Values of the Redis subchart (`maxmemory`, resources...) |
 
