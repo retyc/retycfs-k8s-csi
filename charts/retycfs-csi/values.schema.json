@@ -168,6 +168,14 @@
         "hostAliases": { "type": "array", "items": { "type": "object" } },
         "hostPID": { "type": "boolean" },
         "resources": { "type": "object" },
+        "maxResources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": { "$ref": "#/$defs/cpuMemory" },
+            "limits": { "$ref": "#/$defs/cpuMemory" }
+          }
+        },
         "drainTimeout": { "type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" },
         "priorityClassName": { "type": "string" },
         "spoolDir": { "type": "string", "pattern": "^/" }
@@ -216,6 +224,14 @@
     "redis": { "type": "object", "description": "Values of the CloudPirates Redis subchart, checked by its own schema." }
   },
   "$defs": {
+    "cpuMemory": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu": { "type": ["string", "number"] },
+        "memory": { "type": ["string", "number"] }
+      }
+    },
     "serviceAccount": {
       "type": "object",
       "properties": {

@@ -99,9 +99,12 @@ spec:
         'annotation csi.retycfs.com/local-file = "' + variables.ann['csi.retycfs.com/local-file'] + '": "none" cannot be combined with patterns'
       message: 'annotation csi.retycfs.com/local-file: "none" cannot be combined with patterns'
       reason: Invalid
-    # resource.ParseQuantity, and strictly positive.
-    {{- range list "mount-cpu-request" "mount-cpu-limit" "mount-memory-request" "mount-memory-limit" }}
-    {{- $k := printf "csi.retycfs.com/%s" . }}
+    # resource.ParseQuantity, strictly positive, and no more than the driver's ceiling
+    # (mount.maxResources): above it the mount pod would get the ceiling, with an event on the claim.
+    {{- $max := include "retycfs-csi.mountMaxResources" . | fromJson }}
+    {{- range $ann, $where := dict "mount-cpu-request" (list "requests" "cpu") "mount-cpu-limit" (list "limits" "cpu") "mount-memory-request" (list "requests" "memory") "mount-memory-limit" (list "limits" "memory") }}
+    {{- $k := printf "csi.retycfs.com/%s" $ann }}
+    {{- $ceiling := get (get $max (index $where 0)) (index $where 1) }}
     - expression: >-
         !('{{ $k }}' in variables.changed)
         || (isQuantity(variables.ann['{{ $k }}']) && quantity(variables.ann['{{ $k }}']).isGreaterThan(quantity('0')))
@@ -109,6 +112,15 @@ spec:
         'annotation {{ $k }} = "' + variables.ann['{{ $k }}'] + '": want a positive Kubernetes quantity (100m, 512Mi)'
       message: "annotation {{ $k }}: want a positive Kubernetes quantity (100m, 512Mi)"
       reason: Invalid
+    {{- if $ceiling }}
+    - expression: >-
+        !('{{ $k }}' in variables.changed) || !isQuantity(variables.ann['{{ $k }}'])
+        || !quantity(variables.ann['{{ $k }}']).isGreaterThan(quantity('{{ $ceiling }}'))
+      messageExpression: >-
+        'annotation {{ $k }} = "' + variables.ann['{{ $k }}'] + '": at most {{ $ceiling }} (mount.maxResources of the chart)'
+      message: "annotation {{ $k }}: at most {{ $ceiling }} (mount.maxResources of the chart)"
+      reason: Invalid
+    {{- end }}
     {{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1

@@ -8,6 +8,7 @@ import (
 	"path"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,6 +47,7 @@ const (
 	reasonMountGaveUp   = "MountGaveUp"
 	reasonMountOOM      = "MountOOMKilled"
 	reasonConfigChanged = "MountConfigChanged"
+	reasonCapped        = "MountResourcesCapped"
 )
 
 // NodeServer implements csi.NodeServer. NodeStageVolume starts a retycfs mount pod per volume,
@@ -232,6 +234,14 @@ func (s *NodeServer) stageSpec(
 	if err != nil {
 		return nil, nil, status.Errorf(codes.InvalidArgument, "volume %s (claim %s/%s): %v", req.GetVolumeId(),
 			namespace, name, err)
+	}
+	// Above the administrator's ceilings, the mount pod gets the ceiling (mountpod.Manager.Capped).
+	if _, lowered := s.Pods.Capped(ms.Resources); len(lowered) > 0 {
+		klog.Warningf("NodeStageVolume: volume %s (claim %s/%s): %s", req.GetVolumeId(), namespace, name,
+			strings.Join(lowered, ", "))
+		s.event(claim, corev1.EventTypeWarning, reasonCapped, "The mount pod of volume %s gets less than the "+
+			"csi.retycfs.com/mount-* annotations ask for: %s (the ceilings of the driver, mount.maxResources)",
+			req.GetVolumeId(), strings.Join(lowered, ", "))
 	}
 	creds, err := resolveIdentity(req.GetSecrets(), s.IdentityDir, func() error {
 		return s.checkDefaultIdentity(ctx, req.GetVolumeId(), claim)

@@ -499,6 +499,26 @@ func TestNodeStageRequiresUID(t *testing.T) {
 	}
 }
 
+// Resources asked above the driver's ceilings: the mount pod gets the ceilings, and the claim an event.
+func TestNodeStageCapsResources(t *testing.T) {
+	e := newNodeEnv(t)
+	e.claim(map[string]string{
+		AnnotationUID: "1000", AnnotationMountMemoryRequest: "60Gi", AnnotationMountMemoryLimit: "60Gi",
+		AnnotationMountCPURequest: "100m",
+	})
+	if c := e.stage(e.stageRequest(nil)); c != codes.Aborted {
+		t.Fatalf("stage = %v, want Aborted (pod starting)", c)
+	}
+	r := e.pod().Spec.Containers[0].Resources
+	if r.Requests.Memory().String() != "4Gi" || r.Limits.Memory().String() != "8Gi" ||
+		r.Requests.Cpu().String() != "100m" {
+		t.Fatalf("resources = %v", r)
+	}
+	if !e.hasEvent(reasonCapped, "memory request 60Gi lowered to 4Gi, memory limit 60Gi lowered to 8Gi") {
+		t.Fatalf("events = %q", e.eventList())
+	}
+}
+
 func TestNodeStageConfigAndReadiness(t *testing.T) {
 	e := newNodeEnv(t)
 	e.claim(map[string]string{

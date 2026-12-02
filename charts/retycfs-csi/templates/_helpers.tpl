@@ -220,3 +220,18 @@ Service of the Redis subchart, as the CloudPirates chart names it (cloudpirates.
 {{- end }}
 {{- printf "%s.%s.svc" $name (($r.namespaceOverride | default .Release.Namespace)) }}
 {{- end }}
+
+{{/*
+Ceilings of what a claim's csi.retycfs.com/mount-* annotations may give its mount pod, as JSON:
+`mount.maxResources` over the driver's own defaults (internal/mountpod: DefaultMaxResources, to keep
+in step). Quantities as strings, whatever their YAML type.
+*/}}
+{{- define "retycfs-csi.mountMaxResources" -}}
+{{- $max := dict "requests" (dict "cpu" "2" "memory" "4Gi") "limits" (dict "memory" "8Gi") }}
+{{- range $list := list "requests" "limits" }}
+{{- range $name, $q := (get ($.Values.mount.maxResources | default dict) $list | default dict) }}
+{{- $_ := set (get $max $list) $name ($q | toString) }}
+{{- end }}
+{{- end }}
+{{- $max | toJson }}
+{{- end }}

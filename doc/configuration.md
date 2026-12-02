@@ -473,6 +473,7 @@ config directory.
 | `mount.image.repository` / `tag` / `pullPolicy` | `ghcr.io/retyc/retyc-cli`, the Dockerfile's `RETYC_CLI_VERSION` | image of the mount pods; CI checks it matches the controller's embedded CLI                                                                                                      |
 | `mount.imagePullSecrets`                        | `[]`                                                            | in the driver's namespace                                                                                                                                                        |
 | `mount.resources`                               | 50m and 96Mi requested, 384Mi limit                             | default resources, overridden per claim by the `csi.retycfs.com/mount-*` annotations; raise the memory limit for large trees (see [architecture.md](architecture.md#mount-pods)) |
+| `mount.maxResources`                            | `{}`                                                            | ceilings of the `mount-*` annotations, see below                                                                                                                                 |
 | `mount.drainTimeout`                            | `5m`                                                            | `--drain-timeout`: how long a stopping mount pod may take to send its pending writes; the pod's grace period is 10 s more                                                        |
 | `mount.spoolDir`                                | `/var/lib/retycfs-csi/spool`                                    | host directory of the spools, one subdirectory per volume, files in cleartext until sent                                                                                         |
 | `mount.priorityClassName`                       | `""` (`system-node-critical`)                                   |                                                                                                                                                                                  |
@@ -482,6 +483,16 @@ config directory.
 
 The chart writes these settings into the `<release>-mount-config` ConfigMap (`mount.json`), which the node plugin reads
 at start; a change rolls the node plugin, cuts no mount, and applies to the mount pods created from then on.
+
+**Ceilings of the `mount-*` annotations.** A mount pod runs in the release namespace, outside its claim's
+ResourceQuota and LimitRange, on the node the claim's pods run on and with a critical priority
+(`mount.priorityClassName`): kubelet evicts other pods of the node to admit it. What a claim may ask for is therefore
+capped: `mount.maxResources` (`requests.cpu`, `requests.memory`, `limits.cpu`, `limits.memory`), each ceiling left out
+keeping the driver's own: `2` CPU and `4Gi` requested, `8Gi` of memory limit, no ceiling on the CPU limit. The
+admission policy refuses a claim whose annotation is above its ceiling. For a claim admitted before, or without the
+policy, the driver lowers the value to the ceiling when it builds the mount pod and records a `MountResourcesCapped`
+event on the claim. The ceilings bound each mount pod, not their number: on a cluster open to tenants, also consider a
+lower `mount.priorityClassName`, or a ResourceQuota on the release namespace.
 
 ### Cache
 
@@ -574,6 +585,7 @@ Written by the chart from the `mount.*` and `cache.*` values. Unknown keys fail 
 | `cliVersion`                                                                                     | the image tag                     | version recorded on the pods, compared for `retycfs_csi_mount_pod_outdated` |
 | `imagePullPolicy`, `imagePullSecrets`, `extraEnv`, `hostAliases`, `hostPID`, `priorityClassName` |                                   | copied into every mount pod                                                 |
 | `resources`                                                                                      | 50m / 96Mi requested, 384Mi limit | default resources of the mount container                                    |
+| `maxResources`                                                                                   | 2 / 4Gi requested, 8Gi limit      | ceilings of the claims' `mount-*` annotations                               |
 | `kubeletDir`                                                                                     | `/var/lib/kubelet`                | staging paths must be under `<kubeletDir>/plugins`                          |
 | `spoolDir`                                                                                       | `/var/lib/retycfs-csi/spool`      |                                                                             |
 | `drainTimeout`                                                                                   | `5m`                              | Go duration                                                                 |

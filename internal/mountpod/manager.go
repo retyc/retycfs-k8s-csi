@@ -77,6 +77,20 @@ func DefaultResources() corev1.ResourceRequirements {
 	}
 }
 
+// DefaultMaxResources are the ceilings of what a claim's annotations may give a mount container,
+// applied one by one where Config.MaxResources sets none: a mount pod runs in the driver's
+// namespace, outside its claim's quota, on a node the claim's pods choose and with a critical
+// priority, so its requests are not left to the claim alone. No ceiling on the CPU limit, which
+// only restrains the pod.
+func DefaultMaxResources() corev1.ResourceRequirements {
+	return corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("4Gi"),
+		},
+		Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")},
+	}
+}
+
 // GiveUpRetryAfter is how long a give-up on a 77 lasts, from the exit that caused it: the admin may
 // enable the machine again with the same keys, so the volume is tried once more then, and gives up
 // for as long again if refused still. Kubelet's retries do not extend it. A 78 never expires.
@@ -107,6 +121,9 @@ type Config struct {
 	// Resources are the default resources of the mount container (DefaultResources when empty);
 	// Spec.Resources overrides them one request or limit at a time.
 	Resources corev1.ResourceRequirements
+	// MaxResources are the ceilings of Spec.Resources (the claims' annotations): a request or limit
+	// above its ceiling is lowered to it (see Capped). Each one missing takes DefaultMaxResources'.
+	MaxResources corev1.ResourceRequirements
 	// PriorityClassName defaults to system-node-critical.
 	PriorityClassName string
 	// KubeletDir defaults to /var/lib/kubelet. The staging paths must be under <KubeletDir>/plugins,
@@ -165,6 +182,7 @@ func New(kube kubernetes.Interface, cfg Config) *Manager {
 	if len(cfg.Resources.Requests) == 0 && len(cfg.Resources.Limits) == 0 {
 		cfg.Resources = DefaultResources()
 	}
+	cfg.MaxResources = withDefaultMax(cfg.MaxResources)
 	setDefault(&cfg.PriorityClassName, defaultPriorityClass)
 	setDefault(&cfg.KubeletDir, defaultKubeletDir)
 	setDefault(&cfg.SpoolRoot, defaultSpoolRoot)
@@ -176,6 +194,19 @@ func New(kube kubernetes.Interface, cfg Config) *Manager {
 	setDefault(&cfg.MaxFatalExits, defaultMaxFatalExits)
 
 	return &Manager{Kube: kube, cfg: cfg, backoffs: map[string]*backoffEntry{}}
+}
+
+// withDefaultMax returns ceilings completed with the ceilings of DefaultMaxResources it does not set.
+func withDefaultMax(ceilings corev1.ResourceRequirements) corev1.ResourceRequirements {
+	out := DefaultMaxResources()
+	for name, q := range ceilings.Requests {
+		out.Requests[name] = q.DeepCopy()
+	}
+	for name, q := range ceilings.Limits {
+		out.Limits[name] = q.DeepCopy()
+	}
+
+	return out
 }
 
 func setDefault[T comparable](v *T, def T) {

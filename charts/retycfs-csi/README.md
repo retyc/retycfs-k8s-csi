@@ -105,6 +105,7 @@ StatefulSet's pods stay `Pending` and its events repeat the refusal.
 | `mount.extraEnv` / `mount.hostAliases` | `[]` | Extra environment (after the driver's) and `/etc/hosts` entries of the mount pods |
 | `mount.hostPID` | `false` | Share the host PID namespace (diagnosis only) |
 | `mount.resources` | requests `cpu: 50m`, `memory: 96Mi`; limit `memory: 384Mi` | Default resources, overridden per claim by the `csi.retycfs.com/mount-*` annotations |
+| `mount.maxResources` | `{}` (requests `cpu: 2`, `memory: 4Gi`; limit `memory: 8Gi`) | Ceilings of the `csi.retycfs.com/mount-*` annotations: refused above by the admission policy, lowered to the ceiling by the driver |
 | `mount.drainTimeout` | `5m` | Time a stopping mount pod gets to send its pending writes |
 | `mount.priorityClassName` | `""` | Empty means `system-node-critical` |
 | `mount.spoolDir` | `/var/lib/retycfs-csi/spool` | Host directory of the spools, one per volume |

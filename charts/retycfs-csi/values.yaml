@@ -360,6 +360,19 @@ mount:
       memory: 96Mi
     limits:
       memory: 384Mi
+  # -- Ceilings of what a claim's csi.retycfs.com/mount-* annotations may ask for. A mount pod runs
+  # in the release namespace, outside its claim's quota, on the node the claim's pods run on and
+  # with a critical priority: without ceilings, any claim could take a node's resources from the
+  # other pods. The admission policy refuses an annotation above its ceiling; for a claim that
+  # already has one, the mount pod gets the ceiling and the claim a MountResourcesCapped event.
+  # Each ceiling left out keeps the driver's own: requests cpu 2 and memory 4Gi, limit memory 8Gi
+  # (no ceiling on the CPU limit).
+  maxResources: {}
+  #  requests:
+  #    cpu: "1"
+  #    memory: 1Gi
+  #  limits:
+  #    memory: 2Gi
   # -- How long a stopping mount pod may take to send its pending writes (`--drain-timeout`).
   drainTimeout: 5m
   # -- Priority class of the mount pods; empty means system-node-critical.

@@ -363,6 +363,47 @@ func TestResources(t *testing.T) {
 	}
 }
 
+// What a claim asks for above the ceilings is lowered to them: the default ones, or the configured
+// ones, each on its own. The CPU limit has no default ceiling.
+func TestResourcesCapped(t *testing.T) {
+	asked := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("60"), corev1.ResourceMemory: resource.MustParse("200Gi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("64"), corev1.ResourceMemory: resource.MustParse("300Gi"),
+		},
+	}
+	m := New(nil, Config{})
+	r := m.resources(&Spec{Resources: asked})
+	if r.Requests.Cpu().String() != "2" || r.Requests.Memory().String() != "4Gi" ||
+		r.Limits.Cpu().String() != "64" || r.Limits.Memory().String() != "8Gi" {
+		t.Errorf("resources under the default ceilings = %v", r)
+	}
+	if _, lowered := m.Capped(asked); len(lowered) != 3 || lowered[1] != "memory request 200Gi lowered to 4Gi" {
+		t.Errorf("lowered = %q", lowered)
+	}
+
+	m = New(nil, Config{MaxResources: corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+	}})
+	r = m.resources(&Spec{Resources: asked})
+	if r.Requests.Cpu().String() != "2" || r.Requests.Memory().String() != "512Mi" ||
+		r.Limits.Cpu().String() != "1" || r.Limits.Memory().String() != "8Gi" {
+		t.Errorf("resources under configured ceilings = %v", r)
+	}
+
+	// Under the ceilings, nothing changes, the config hash included.
+	within := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
+		Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")},
+	}
+	if got, lowered := m.Capped(within); len(lowered) != 0 || got.Limits.Memory().String() != "8Gi" {
+		t.Errorf("capped within the ceilings = %v, %q", got, lowered)
+	}
+}
+
 func TestEnsureIdempotentAndConfigChange(t *testing.T) {
 	e := newEnv(t)
 	first := e.ensure(testSpec())
