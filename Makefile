@@ -16,7 +16,7 @@ LDFLAGS      := -s -w -X $(MODULE)/internal/driver.DriverVersion=$(VERSION)
 CHART        := charts/retycfs-csi
 
 .PHONY: build test vet lint vulncheck clean image image-dev helm-lint helm-template helm-package \
-	vm-stop vm-sync vm-load vm-helm vm-restart shell-server shell-agent
+	vm-stop vm-sync vm-load vm-helm vm-restart shell-server shell-agent e2e
 
 ## Build the driver binary (both controller and node modes)
 build:
@@ -153,3 +153,11 @@ endif
 ## (IfNotPresent + unchanged tag = no rollout on its own), and wait for them. Typical loop: make image-dev vm-load vm-restart
 vm-restart:
 	$(VM_SH) "kubectl -n $(VM_NAMESPACE) rollout restart deploy/retycfs-csi-controller deploy/retycfs-csi-enroller ds/retycfs-csi-node && kubectl -n $(VM_NAMESPACE) rollout status deploy/retycfs-csi-controller --timeout=180s && kubectl -n $(VM_NAMESPACE) rollout status deploy/retycfs-csi-enroller --timeout=180s && kubectl -n $(VM_NAMESPACE) rollout status ds/retycfs-csi-node --timeout=180s"
+
+## Failure scenarios against the test cluster (test/e2e, doc/testing.md): each one creates its claims
+## in its own namespace, against the dev API, breaks something and checks the data and what the
+## driver leaves behind. One at a time: `make e2e E2E_RUN=TestKillMountPod/sigkill`. E2E_KEEP=1 keeps
+## the namespace of a failed scenario. Capped (GOMAXPROCS, -p 1): the VMs run on this machine.
+E2E_RUN ?= .
+e2e:
+	GOMAXPROCS=2 go test -tags e2e -p 1 -count=1 -timeout 60m -v -run '$(E2E_RUN)' ./test/e2e/
