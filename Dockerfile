@@ -1,10 +1,10 @@
-# The retyc-cli release embedded in the image — the single source of truth for that version.
-# Bump it here (Dependabot proposes it); `make image RETYC_CLI_VERSION=...` overrides for a
-# one-off build. It must match the mount pods' image in the chart's values.yaml.
-ARG RETYC_CLI_VERSION=v1.7.0
-# Registry/repository of the retyc-cli image; `make image RETYC_CLI_IMAGE=...` overrides it (e.g.
-# the development CLI, ghcr.io/retyc/retyc-cli-dev: make image-dev).
-ARG RETYC_CLI_IMAGE=ghcr.io/retyc/retyc-cli
+# Version of the retyc-cli core library (github.com/retyc/retyc-cli/core) linked into the driver,
+# reported as an image label. go.mod is the single source of truth (Dependabot proposes it); `make
+# image` computes it with `go list -m` and passes it, as a label cannot be read from a file. The
+# chart's mount.image must be the same release (make helm-lint checks it).
+ARG RETYC_CORE_VERSION=unknown
+# Extra build tags for the driver: `make image-dev` passes `-tags dev` (RETYC_INSECURE honoured).
+ARG GOFLAGS_TAGS=
 # Build provenance, set by `make image` (git describe / rev-parse / date -u); also reported by the
 # driver's GetPluginInfo through ldflags.
 ARG VERSION=dev
@@ -24,31 +24,29 @@ COPY . .
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
-    -ldflags "-s -w -X github.com/retyc/retycfs-k8s-csi/internal/driver.DriverVersion=${VERSION}" \
+ARG GOFLAGS_TAGS
+ARG RETYC_CORE_VERSION
+# The core's version also goes into the driver: it opens the User-Agent the API checks (426).
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath ${GOFLAGS_TAGS} \
+    -ldflags "-s -w -X github.com/retyc/retycfs-k8s-csi/internal/driver.DriverVersion=${VERSION} \
+    -X github.com/retyc/retycfs-k8s-csi/internal/retycclient.CoreVersion=${RETYC_CORE_VERSION}" \
     -o /retycfs-k8s-csi .
-
-# Reuse the officially published retyc-cli image instead of vendoring/rebuilding the binary —
-# storage space management is security-sensitive (AGE crypto) and should always run
-# the same vetted build the CLI team ships. Pulled from GitHub's registry (same digest as the
-# Docker Hub mirror, no anonymous pull limits, provenance attached to the source repository).
-FROM ${RETYC_CLI_IMAGE}:${RETYC_CLI_VERSION} AS retyc
 
 FROM debian:trixie-slim
 
-# ca-certificates for the controller's HTTPS calls; the `mount` binary (util-linux, in the base
-# image) is what k8s.io/mount-utils calls for the bind mounts.
+# ca-certificates for the controller's and enroller's HTTPS calls (the Retyc API, through the
+# retyc-cli core library linked into the driver: no retyc binary in this image); the `mount`
+# binary (util-linux, in the base image) is what k8s.io/mount-utils calls for the bind mounts.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
-COPY --from=retyc /retyc /usr/local/bin/retyc
 COPY --from=builder /retycfs-k8s-csi /usr/local/bin/retycfs-k8s-csi
 
 # Last on purpose: REVISION and CREATED change on every build, and an ARG is part of the cache key
 # of every RUN that follows it — declared at the top of the stage, they re-ran the apt-get above
 # (under QEMU for the foreign platform) on each build.
-ARG RETYC_CLI_VERSION
+ARG RETYC_CORE_VERSION
 ARG VERSION
 ARG REVISION
 ARG CREATED
@@ -64,6 +62,6 @@ LABEL org.opencontainers.image.title="RetycFS CSI Driver" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.created="${CREATED}" \
       org.opencontainers.image.base.name="docker.io/library/debian:trixie-slim" \
-      com.retyc.cli.version="${RETYC_CLI_VERSION}"
+      com.retyc.core.version="${RETYC_CORE_VERSION}"
 
 ENTRYPOINT ["/usr/local/bin/retycfs-k8s-csi"]

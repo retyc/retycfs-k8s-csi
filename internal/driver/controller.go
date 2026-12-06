@@ -22,13 +22,13 @@ import (
 	"github.com/retyc/retycfs-k8s-csi/internal/retycclient"
 )
 
-// ControllerServer implements csi.ControllerServer by execing the retyc CLI. 1 CSI volume = 1
+// ControllerServer implements csi.ControllerServer on the Retyc API (retycclient). 1 CSI volume = 1
 // Retyc storage space, titled after the CSI-generated volume name (req.GetName(), always unique),
 // and identified by the space ID (the volume handle).
 type ControllerServer struct {
 	csi.UnimplementedControllerServer
-	// Retyc runs the CLI with the driver's environment and no identity: each request gets a copy
-	// that runs as its identity (see client).
+	// Retyc is the API client without an identity: each request gets a copy that calls as its
+	// identity (see client).
 	Retyc *retycclient.Client
 	// IdentityDir holds the driver's default identity (its Secret, mounted), read at each request
 	// that carries no CSI secrets.
@@ -572,7 +572,7 @@ func updateError(id string, err error) error {
 	return apiError(err, "updating storage space %q", id)
 }
 
-// apiError maps a failure of the CLI to a CSI status, prefixed with what was being done, from the
+// apiError maps a failure of the Retyc API to a CSI status, prefixed with what was being done, from the
 // error's kind (see retycclient):
 //   - no storage left (plan_exceeded, storage_exceeded): ResourceExhausted;
 //   - a reservation that cannot be shrunk or is below the minimum: OutOfRange;
@@ -599,11 +599,11 @@ func apiError(err error, format string, args ...any) error {
 				"Machines, or recreate the RetycIdentity)"
 	case retycclient.IsConfig(err):
 		code, hint = codes.FailedPrecondition,
-			" (the machine account's configuration is refused: its AGE key is not the account's active key, a "+
-				"file of it is readable by others, or RETYC_TOKEN/RETYC_KEY_PASSPHRASE are set alongside it)"
+			" (the machine account's configuration is refused: a file of its Secret is missing or invalid, or "+
+				"its AGE key is not the account's active key)"
 	case retycclient.IsCLITooOld(err):
 		code, hint = codes.FailedPrecondition,
-			" (the Retyc API refuses the retyc CLI of the driver image as too old: upgrade the driver)"
+			" (the Retyc API refuses the Retyc library of the driver as too old: upgrade the driver)"
 	case retycclient.IsForbidden(err):
 		code = codes.PermissionDenied
 	case retycclient.IsRateLimited(err):

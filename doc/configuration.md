@@ -485,7 +485,7 @@ The enroller runs one replica, replaced rather than rolled (`Recreate`), non-roo
 keys of the enrollments under way only touch its in-memory `/tmp`. It needs HTTPS to `api.retyc.com` and
 `auth.retyc.com`, like the controller.
 
-Each enrollment awaiting approval keeps a `retyc` process alive in the enroller (about 30 MiB), for as long as its
+Each enrollment awaiting approval stays pending in the enroller (about 30 MiB), for as long as its
 request lives. The enroller runs 6 at once (`--max-enrollments`): a `RetycIdentity` beyond that stays `Pending` with
 the message `waiting to enroll` until one is approved, denied, expired or deleted. With more identities to approve at
 the same time, raise both the bound and the memory limit, about 30 MiB each:
@@ -498,7 +498,7 @@ config directory.
 
 | Value                                           | Default                                                         | Description                                                                                                                                                                      |
 |-------------------------------------------------|-----------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `mount.image.repository` / `tag` / `pullPolicy` | `ghcr.io/retyc/retyc-cli`, the Dockerfile's `RETYC_CLI_VERSION` | image of the mount pods; CI checks it matches the controller's embedded CLI                                                                                                      |
+| `mount.image.repository` / `tag` / `pullPolicy` | `ghcr.io/retyc/retyc-cli`, the version of the `retyc-cli/core` module in go.mod | image of the mount pods; CI checks it matches the retyc-cli core library the driver links (go.mod)                                                                                                      |
 | `mount.imagePullSecrets`                        | `[]`                                                            | in the driver's namespace                                                                                                                                                        |
 | `mount.resources`                               | 50m and 96Mi requested, 384Mi limit                             | default resources, overridden per claim by the `csi.retycfs.com/mount-*` annotations; raise the memory limit for large trees (see [architecture.md](architecture.md#mount-pods)) |
 | `mount.maxResources`                            | `{}`                                                            | ceilings of the `mount-*` annotations, see below                                                                                                                                 |
@@ -592,7 +592,6 @@ account's keys, and `kube-system` usually has many other readers (NOTES warns).
 |-----------------------------|---------------------------------------------|----------------------------------------------------------------------------------------------------|
 | `--mode`                    |                                             | `controller`, `node` or `enroller` (required)                                                      |
 | `--endpoint`                | `unix:///csi/csi.sock`                      | CSI gRPC endpoint; only `unix://` is supported                                                     |
-| `--retyc-bin`               | `retyc`                                     | path to the `retyc` CLI binary (controller)                                                        |
 | `--http-endpoint`           | `:9808`                                     | address of the `/healthz`, `/readyz` and `/metrics` endpoints; empty disables them                 |
 | `--node-id`                 | `$NODE_ID`, `$NODE_NAME`, then the hostname | Kubernetes name of the node, reported by `NodeGetInfo`; the mount pods run there (node mode)       |
 | `--mount-config`            | `/etc/retycfs-csi/mount.json`               | JSON configuration of the mount pods (node mode)                                                   |
@@ -631,8 +630,9 @@ Written by the chart from the `mount.*` and `cache.*` values. Unknown keys fail 
 | `POD_NAMESPACE`, `HOME=/tmp` | enroller  | downward API; the CLI's home, in memory                    |
 | `RETYC_CACHE_REDIS_URL`      | node      | from the Redis Secret, copied into the mount pods' Secrets |
 
-The controller passes its environment to every `retyc` subprocess, with
-`RETYC_MACHINE_DIR` set to a `0700` temporary directory (in memory) holding the identity of the request. Every mount pod
+The controller and the enroller read `RETYC_API_BASE_URL`, `RETYC_API_RETRY_MAX_WAIT` and `RETYC_API_RETRY_MAX_ATTEMPTS` from
+their environment (`controller.extraEnv`, `enroller.extraEnv`) for their calls to the Retyc API. `RETYC_INSECURE` is honoured
+only by a development build (`make image-dev`, `-tags dev`). Every mount pod
 projects the files of its own Secret (the cluster-wide identity, or a copy of the tenant's) and gets `RETYC_MACHINE_DIR`
 on them, `RETYC_CONFIG_DIR`, `RETYC_CACHE_REDIS_URL` with Redis, then `mount.extraEnv`.
 
@@ -651,8 +651,8 @@ shows on its claim and its pods.
 | liveness  | `/healthz` | 30 s, 5 failures | the process serves HTTP at all                                    |
 | readiness | `/readyz`  | 10 s, 2 failures | the process serves (the identities show on their `RetycIdentity`) |
 
-The node plugin runs no `retyc` process: 32 MiB requested, 128 MiB limit. The controller: 64 MiB requested, 512 MiB
-limit. The enroller: 32 MiB requested, 256 MiB limit (one `retyc machine enroll` process per pending enrollment). The
+The node plugin runs no retyc code: 32 MiB requested, 128 MiB limit. The controller: 64 MiB requested, 512 MiB
+limit. The enroller: 32 MiB requested, 256 MiB limit (one pending enrollment each). The
 mount pods' resources are under `mount.resources`.
 
 ## Metrics
@@ -699,13 +699,14 @@ pods' `/readyz`), e.g. with a NetworkPolicy in `extraObjects`.
 
 ## Image
 
-The `ghcr.io/retyc/retyc-cli` release embedded in the controller image is pinned by `ARG RETYC_CLI_VERSION` in the
-`Dockerfile`, and the same version must be `mount.image.tag` in the chart (`make helm-lint` checks it). For a one-off
-build against another release, or the development CLI (`make image-dev`, see [testing.md](testing.md)):
+The driver links the `github.com/retyc/retyc-cli/core` library, pinned in `go.mod` (the `com.retyc.core.version` image
+label), and the same release must be `mount.image.tag` in the chart (`make helm-lint` checks it). The image holds no
+`retyc` binary. For the development build, which honours `RETYC_INSECURE` (`make image-dev`, see
+[testing.md](testing.md)):
 
 ```sh
-make image RETYC_CLI_VERSION=v1.7.0
-make image RETYC_CLI_IMAGE=ghcr.io/retyc/retyc-cli-dev RETYC_CLI_VERSION=master
+make image
+make image-dev
 ```
 
 The image is based on `debian:trixie-slim`, for the `mount` binary the bind mounts use, with CA certificates.

@@ -59,7 +59,7 @@ jobs:
               - '.github/workflows/main.yml'
               - '.github/workflows/_docker.yml'
 
-  # Builds the full image (driver + embedded retyc-cli) for both platforms when its build inputs
+  # Builds the full image (driver + linked retyc-cli core library) for both platforms when its build inputs
   # change, so a broken Dockerfile fails the PR rather than the release; on the default branch it
   # is always built and pushed (as `master`). `latest` belongs to the release workflow. Any other
   # branch can still be built on demand with the "Docker (manual)" workflow.

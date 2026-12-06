@@ -203,7 +203,9 @@ controller:
   hostAliases: []
   # -- Extra arguments for the driver container.
   extraArgs: []
-  # -- Extra environment variables for the driver container, e.g. an egress proxy:
+  # -- Extra environment variables for the driver container, e.g. an egress proxy. The controller calls the Retyc API through
+  # the retyc-cli core library and reads RETYC_API_BASE_URL, RETYC_API_RETRY_MAX_WAIT and
+  # RETYC_API_RETRY_MAX_ATTEMPTS (RETYC_INSECURE only in a dev build):
   #   extraEnv:
   #     - {name: HTTPS_PROXY, value: http://proxy.internal:3128}
   #     - {name: NO_PROXY, value: 127.0.0.1,localhost,10.0.0.0/8}
@@ -335,11 +337,12 @@ enroller:
   # -- Extra arguments for the enroller container, e.g. `--max-enrollments=20` to run more than
   # 6 enrollments at once (raise `resources.limits.memory` with it, about 30Mi each).
   extraArgs: []
-  # -- Extra environment variables for the enroller container, e.g. an egress proxy.
+  # -- Extra environment variables for the enroller container, e.g. an egress proxy. Like the
+  # controller, it reads RETYC_API_BASE_URL, RETYC_API_RETRY_MAX_WAIT and RETYC_API_RETRY_MAX_ATTEMPTS.
   extraEnv: []
   extraVolumes: []
   extraVolumeMounts: []
-  # Each enrollment runs one retyc process that waits for the approval (15 minutes at most), about
+  # Each pending enrollment waits for the approval (15 minutes at most), about
   # 30Mi each, 6 at once (`--max-enrollments`): the others wait for their turn.
   resources:
     requests:
