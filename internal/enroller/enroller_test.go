@@ -335,7 +335,7 @@ func TestExpiredFourTimesThenRetry(t *testing.T) {
 	v.retyc.outcome = func(dir string, emit func(retycclient.EnrollEvent)) error {
 		pendingEvent(dir, emit)
 
-		return &retycclient.Error{Kind: retycclient.KindEnrollmentExpired}
+		return &retycclient.Error{Kind: retycclient.KindEnrollmentExpired, ExitCode: 1}
 	}
 	v.run(t, tenantNS)
 	st := v.status(t, tenantNS).Status
@@ -374,7 +374,7 @@ func TestDenied(t *testing.T) {
 		pendingEvent(dir, emit)
 		emit(retycclient.EnrollEvent{Event: retycclient.EnrollDenied, EnrollmentID: "enr-1"})
 
-		return &retycclient.Error{Kind: retycclient.KindEnrollmentDenied}
+		return &retycclient.Error{Kind: retycclient.KindEnrollmentDenied, ExitCode: retycclient.ExitConfig}
 	}
 	v.run(t, tenantNS)
 	v.run(t, tenantNS)
@@ -387,7 +387,7 @@ func TestDenied(t *testing.T) {
 func TestConfigRefusedRejected(t *testing.T) {
 	v := newEnv(t, nil, identityObj(tenantNS, ObjectName, "ri-1", map[string]any{"organizationID": org}))
 	v.retyc.outcome = func(string, func(retycclient.EnrollEvent)) error {
-		return &retycclient.Error{Kind: retycclient.KindConfig, Message: "unknown org"}
+		return &retycclient.Error{Kind: retycclient.KindConfig, ExitCode: retycclient.ExitConfig, Message: "unknown org"}
 	}
 	v.run(t, tenantNS)
 	v.run(t, tenantNS)
@@ -1064,7 +1064,7 @@ func TestRetryOnDeniedDoesNotEnroll(t *testing.T) {
 	v.retyc.outcome = func(dir string, emit func(retycclient.EnrollEvent)) error {
 		pendingEvent(dir, emit)
 
-		return &retycclient.Error{Kind: retycclient.KindEnrollmentDenied}
+		return &retycclient.Error{Kind: retycclient.KindEnrollmentDenied, ExitCode: retycclient.ExitConfig}
 	}
 	v.run(t, tenantNS)
 	u, _ := v.e.resource(tenantNS).Get(context.Background(), ObjectName, metav1.GetOptions{})

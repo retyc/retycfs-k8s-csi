@@ -1,16 +1,17 @@
 MODULE       := github.com/retyc/retycfs-k8s-csi
 BINARY       := retycfs-k8s-csi
 IMAGE        ?= ghcr.io/retyc/retycfs-k8s-csi:dev
-# Version of the retyc-cli core library linked into the driver (go.mod), for the image label and
-# the User-Agent of the API requests (retycclient.CoreVersion). Empty
-# until go.mod requires it.
-CORE_VERSION := $(shell go list -m -f '{{.Version}}' github.com/retyc/retyc-cli/core 2>/dev/null)
+RETYC_CLI_IMAGE ?= ghcr.io/retyc/retyc-cli
+# Development build of retyc-cli (no `prod` tag: honours RETYC_INSECURE), published from its master.
+CLI_DEV_IMAGE ?= ghcr.io/retyc/retyc-cli-dev
+CLI_DEV_TAG  ?= master
+# 0 builds against the local copy of the CLI image (one built or imported here, not published).
+CLI_PULL     ?= 1
 VERSION      ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 REVISION     := $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
 CREATED      := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 EPOCH        := $(shell date -u +%s)
-LDFLAGS      := -s -w -X $(MODULE)/internal/driver.DriverVersion=$(VERSION) \
-                -X $(MODULE)/internal/retycclient.CoreVersion=$(CORE_VERSION)
+LDFLAGS      := -s -w -X $(MODULE)/internal/driver.DriverVersion=$(VERSION)
 
 CHART        := charts/retycfs-csi
 
@@ -40,21 +41,25 @@ clean:
 	rm -f $(BINARY)
 
 ## Build the container image (controller + node share one image, see main.go --mode), with OCI
-## provenance labels from git. The driver links the retyc-cli core library (version pinned in go.mod,
-## reported as the com.retyc.core.version label); the image holds no retyc binary. `VERSION=v1.0.0`
-## sets the image version, `GO_TAGS=dev` builds with `-tags dev`.
+## provenance labels from git. The embedded retyc-cli version is pinned in the Dockerfile;
+## `make image RETYC_CLI_VERSION=commit-xxxxxxx` overrides it for a one-off build, `RETYC_CLI_IMAGE`
+## the CLI image repository, `VERSION=v1.0.0` the image version. With RETYC_CLI_VERSION, `--pull`
+## fetches that CLI tag again: a moving one (master) would otherwise stay at its local copy;
+## CLI_PULL=0 keeps the local one (e.g. make image-dev CLI_DEV_TAG=<local tag> CLI_PULL=0).
 image:
 	docker build \
-	  --build-arg RETYC_CORE_VERSION=$(or $(CORE_VERSION),unknown) $(if $(GO_TAGS),--build-arg GOFLAGS_TAGS="-tags $(GO_TAGS)") \
+	  $(if $(RETYC_CLI_VERSION),--no-cache $(if $(filter 1,$(CLI_PULL)),--pull) --build-arg RETYC_CLI_VERSION=$(RETYC_CLI_VERSION) --build-arg SOURCE_DATE_EPOCH=0) \
+	  --build-arg RETYC_CLI_IMAGE=$(RETYC_CLI_IMAGE) \
 	  --build-arg VERSION=$(VERSION) --build-arg REVISION=$(REVISION) --build-arg CREATED=$(CREATED) \
 	  -t $(IMAGE) .
 
-## The image built with `-tags dev`, for the test VMs and the dev API (RETYC_INSECURE accepts the dev
-## API's certificate, see examples/helm-values/dev-vm-values.yaml).
+## The image against the development CLI (CLI_DEV_IMAGE:CLI_DEV_TAG), for the test VMs and the dev
+## API: the controller embeds its binary, as the mount pods of examples/helm-values/dev-vm-values.yaml
+## run it.
 image-dev:
-	$(MAKE) image GO_TAGS=dev
+	$(MAKE) image RETYC_CLI_IMAGE=$(CLI_DEV_IMAGE) RETYC_CLI_VERSION=$(CLI_DEV_TAG)
 
-## Lint the Helm chart (values schema included), check that its mount image is the core library's release, and
+## Lint the Helm chart (values schema included), check that it runs the Dockerfile's retyc-cli, and
 ## render it with and without a cluster-wide identity.
 helm-lint:
 	helm dependency build $(CHART)

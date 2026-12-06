@@ -35,12 +35,14 @@ import (
 	"github.com/retyc/retycfs-k8s-csi/internal/identity"
 	"github.com/retyc/retycfs-k8s-csi/internal/mount"
 	"github.com/retyc/retycfs-k8s-csi/internal/mountpod"
+	"github.com/retyc/retycfs-k8s-csi/internal/retycclient"
 )
 
 func main() {
 	var (
 		mode     = flag.String("mode", "", "plugin mode: controller | node | enroller")
 		endpoint = flag.String("endpoint", "unix:///csi/csi.sock", "CSI gRPC endpoint")
+		retycBin = flag.String("retyc-bin", "retyc", "path to the retyc CLI binary")
 		nodeID   = flag.String("node-id", "",
 			"Kubernetes name of the node, reported by NodeGetInfo (node mode only, default: $NODE_ID, $NODE_NAME)")
 		mountConfig = flag.String("mount-config", "/etc/retycfs-csi/mount.json",
@@ -57,14 +59,14 @@ func main() {
 		clusterName = flag.String("cluster-name", enroller.DefaultClusterName,
 			"prefix of the machines' default display name, \"<cluster name>/<namespace>\" (enroller mode only)")
 		maxEnrollments = flag.Int("max-enrollments", enroller.DefaultMaxEnrollments,
-			"enrollments run at once, each one lives until its request is answered; the others "+
+			"enrollments run at once, each a retyc process that lives until its request is answered; the others "+
 				"wait (enroller mode only)")
 	)
 	klog.InitFlags(nil)
 	flag.Parse()
 
 	opts := options{
-		mode: *mode, endpoint: *endpoint, nodeID: *nodeID,
+		mode: *mode, endpoint: *endpoint, retycBin: *retycBin, nodeID: *nodeID,
 		mountConfig: *mountConfig, namespace: *namespace, httpEndpoint: *httpEndpoint,
 		identityDir: *identityDir, defaultOrg: *defaultOrg, clusterName: *clusterName,
 		maxEnrollments: *maxEnrollments,
@@ -75,9 +77,9 @@ func main() {
 }
 
 type options struct {
-	mode, endpoint, nodeID, mountConfig, namespace, httpEndpoint, identityDir string
-	defaultOrg, clusterName                                                   string
-	maxEnrollments                                                            int
+	mode, endpoint, retycBin, nodeID, mountConfig, namespace, httpEndpoint, identityDir string
+	defaultOrg, clusterName                                                             string
+	maxEnrollments                                                                      int
 }
 
 // defaultIdentity reads the default identity from dir and fails unless it is complete.
@@ -100,7 +102,7 @@ func run(o options) error {
 		return runEnroller(ctx, o)
 	}
 
-	server := grpc.NewServer(grpc.ChainUnaryInterceptor(recoverUnary))
+	server := grpc.NewServer()
 	// Node mode only: the reconciliation of the mount pods with the mounts.
 	var (
 		recoverPods func(context.Context)
@@ -125,10 +127,7 @@ func run(o options) error {
 
 	switch o.mode {
 	case "controller":
-		retyc, err := newRetycClient()
-		if err != nil {
-			return err
-		}
+		retyc := retycclient.New(o.retycBin, nil)
 		kube, err := inClusterClient()
 		if err != nil {
 			return err
@@ -285,10 +284,7 @@ func runEnroller(ctx context.Context, o options) error {
 	if err != nil {
 		return fmt.Errorf("creating the dynamic Kubernetes client: %w", err)
 	}
-	retyc, err := newRetycClient()
-	if err != nil {
-		return err
-	}
+	retyc := retycclient.New(o.retycBin, nil)
 	events, flushEvents := eventRecorder(kube, driver.DriverName+"-enroller", "")
 	defer flushEvents()
 	e := &enroller.Enroller{

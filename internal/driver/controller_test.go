@@ -2,12 +2,11 @@ package driver
 
 import (
 	"context"
-	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -18,137 +17,73 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/record"
 
-	"github.com/retyc/retyc-cli/core/api"
-
 	"github.com/retyc/retycfs-k8s-csi/internal/identity"
 	"github.com/retyc/retycfs-k8s-csi/internal/retycclient"
-	"github.com/retyc/retycfs-k8s-csi/internal/retycclient/retyctest"
 )
 
-// fakeRetyc is a fake Retyc API (retyctest) with the machine identities the tests name: "default",
-// the driver's own, and any other created on first use (see secrets). Responses are programmed on
-// srv (Fail, AddSpace, SetQuota…); calls lists the API requests as "<identity> <route>".
+// fakeRetyc is a shell stand-in for the retyc CLI. Each command (ls, quota, create, set, rm) prints
+// <dir>/<command>.json on stdout, or <dir>/<command>.err on stderr with exit code 1 when that file
+// exists. Every call is logged as "<client.key of its identity> <args>" in <dir>/calls.
 type fakeRetyc struct {
 	t   *testing.T
-	srv *retyctest.Server
-	ids map[string]*retyctest.Identity
+	dir string
 }
 
 func newFakeRetyc(t *testing.T) *fakeRetyc {
 	t.Helper()
-	f := &fakeRetyc{t: t, srv: retyctest.New(t), ids: map[string]*retyctest.Identity{}}
-	f.srv.SetQuota(f.identity("default").ClientID, api.UserQuota{CountDataroom: 1, MaxCountDataroom: ptr(10)})
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	f := &fakeRetyc{t: t, dir: t.TempDir()}
+	script := `#!/bin/sh
+d=` + f.dir + `
+echo "$(cat "$RETYC_MACHINE_DIR/client.key" 2>/dev/null) $*" >> "$d/calls"
+case "$2 $3" in
+  "space user") c=member ;;
+  "space ls") c=ls ;;
+  "user quota") c=quota ;;
+  "space create") c=create ;;
+  "space set") c=set ;;
+  "space rm") c=rm ;;
+  *) echo "{\"error\":\"unexpected: $*\"}" >&2; exit 2 ;;
+esac
+if [ -f "$d/$c.err" ]; then cat "$d/$c.err" >&2; exit 1; fi
+cat "$d/$c.json"
+`
+	//nolint:gosec // G306: the fixture is a script and must be executable
+	if err := os.WriteFile(filepath.Join(f.dir, "retyc"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.set("ls.json", `{"items":[],"total":0,"page":1,"pages":1}`)
+	f.set("quota.json", `{"count_dataroom":1,"max_count_dataroom":10,"used_storage":0,"max_storage":0}`)
+	f.set("create.json", `{"id":"dr-new","title":"pvc-1"}`)
+	f.set("set.json", `{"id":"dr-1"}`)
+	f.set("rm.json", `{"dataroom_id":"dr-1","uri":"retyc://dr-1","deleted_count":1}`)
+	f.set("member.json", `{}`)
 
 	return f
 }
 
-func ptr[T any](v T) *T { return &v }
-
-// identity returns the identity name, created on first use.
-func (f *fakeRetyc) identity(name string) *retyctest.Identity {
+func (f *fakeRetyc) set(name, content string) {
 	f.t.Helper()
-	id, ok := f.ids[name]
-	if !ok {
-		id = f.srv.NewIdentity(f.t, name)
-		f.ids[name] = id
+	if err := os.WriteFile(filepath.Join(f.dir, name), []byte(content+"\n"), 0o600); err != nil {
+		f.t.Fatal(err)
 	}
-
-	return id
 }
 
-// secrets are the CSI secrets of the identity name.
-func (f *fakeRetyc) secrets(name string) map[string]string {
-	f.t.Helper()
-
-	return f.identity(name).Secrets()
-}
-
-// tenantSecrets are secrets with a k8s.json enrolling them for the namespace of UID nsUID.
-func (f *fakeRetyc) tenantSecrets(name, nsUID string) map[string]string {
-	f.t.Helper()
-	s := f.secrets(name)
-	s[identity.K8sFile] = `{"mode":"tenant","namespace":"team-a","namespaceUID":"` + nsUID + `"}`
-
-	return s
-}
-
-// space adds a storage space owned by the identity owner.
-func (f *fakeRetyc) space(owner string, d api.Dataroom) {
-	f.t.Helper()
-	f.srv.AddSpace(f.t, f.identity(owner).ClientID, d)
-}
-
-// calls returns the API requests received, as "<identity> <route>" (a retyctest route: method and
-// path pattern).
+// calls returns the logged invocations, without the leading --json.
 func (f *fakeRetyc) calls() []string {
-	var out []string
-	for _, r := range f.srv.APIRequests() {
-		out = append(out, r.ClientID+" "+r.Route)
+	data, err := os.ReadFile(filepath.Join(f.dir, "calls")) //nolint:gosec // G304: test fixture path
+	if err != nil {
+		return nil
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	for i, line := range lines {
+		lines[i] = strings.Replace(line, " --json ", " ", 1)
 	}
 
-	return out
+	return lines
 }
-
-// bodies returns the JSON bodies of the requests of route, decoded, and their paths.
-func (f *fakeRetyc) bodies(route string) (bodies []map[string]any, paths []string) {
-	f.t.Helper()
-	for _, r := range f.srv.APIRequests() {
-		if r.Route != route {
-			continue
-		}
-		var b map[string]any
-		if err := json.Unmarshal(r.Body, &b); err != nil {
-			f.t.Fatalf("%s: body %q: %v", route, r.Body, err)
-		}
-		bodies, paths = append(bodies, b), append(paths, r.Path)
-	}
-
-	return bodies, paths
-}
-
-// created returns the body of the last storage space creation.
-func (f *fakeRetyc) created() map[string]any {
-	f.t.Helper()
-	bodies, _ := f.bodies(retyctest.RouteCreateSpace)
-	if len(bodies) == 0 {
-		f.t.Fatalf("no creation: calls = %q", f.calls())
-	}
-
-	return bodies[len(bodies)-1]
-}
-
-// updated returns the path and body of the last storage space update.
-func (f *fakeRetyc) updated() (string, map[string]any) {
-	f.t.Helper()
-	bodies, paths := f.bodies(retyctest.RouteUpdateSpace)
-	if len(bodies) == 0 {
-		f.t.Fatalf("no update: calls = %q", f.calls())
-	}
-
-	return paths[len(paths)-1], bodies[len(bodies)-1]
-}
-
-// wantBody checks that body holds exactly want (JSON numbers are float64).
-func wantBody(t *testing.T, body, want map[string]any) {
-	t.Helper()
-	if len(body) != len(want) {
-		t.Fatalf("body = %v, want %v", body, want)
-	}
-	for k, v := range want {
-		if body[k] != v {
-			t.Fatalf("body = %v, want %v", body, want)
-		}
-	}
-}
-
-// creation are the requests of a storage space creation, after the listing and the quota.
-var creation = []string{
-	"default " + retyctest.RouteActiveKey, "default " + retyctest.RouteServiceAccount,
-	"default " + retyctest.RouteCreateSpace,
-}
-
-// createdID is the ID the fake gives the first storage space created.
-const createdID = "dr-new-1"
 
 // machineSecrets are the CSI secrets of a complete machine identity whose signing key is key.
 func machineSecrets(key string) map[string]string {
@@ -170,7 +105,7 @@ func identityDir(t *testing.T, secrets map[string]string) string {
 	return dir
 }
 
-// controller returns a ControllerServer calling the fake API with the default identity "default",
+// controller returns a ControllerServer running the fake CLI with the default identity "default",
 // and a fake Kubernetes API holding pvcs and the namespace team-a.
 func (f *fakeRetyc) controller(pvcs ...*corev1.PersistentVolumeClaim) *ControllerServer {
 	kube := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a", UID: "uid-team-a"}})
@@ -181,18 +116,9 @@ func (f *fakeRetyc) controller(pvcs ...*corev1.PersistentVolumeClaim) *Controlle
 		}
 	}
 
-	retyc, err := retycclient.New(retycclient.Options{
-		BaseURL: f.srv.URL(), Transport: f.srv.Client(), UserAgent: retycclient.UserAgent("test"),
-		// A 429 is not replayed: the test does not wait.
-		RetryMaxAttempts: 1, RetryMaxWait: time.Millisecond,
-	})
-	if err != nil {
-		f.t.Fatal(err)
-	}
-
 	return &ControllerServer{
-		Retyc:       retyc,
-		IdentityDir: identityDir(f.t, f.secrets("default")),
+		Retyc:       retycclient.New(filepath.Join(f.dir, "retyc"), []string{"RETYC_TOKEN=inherited"}),
+		IdentityDir: identityDir(f.t, machineSecrets("default")),
 		Kube:        kube,
 		Events:      record.NewFakeRecorder(100),
 	}
@@ -239,20 +165,20 @@ func TestCreateVolume_CreatesWithCapacityAndVersioning(t *testing.T) {
 		t.Fatal(err)
 	}
 	vol := resp.GetVolume()
-	if vol.GetVolumeId() != createdID || vol.GetCapacityBytes() != 25<<30 {
+	if vol.GetVolumeId() != "dr-new" || vol.GetCapacityBytes() != 25<<30 {
 		t.Fatalf("volume = %+v", vol)
 	}
 	ctx := vol.GetVolumeContext()
 	if len(ctx) != 2 || ctx[volumeContextPVCName] != "data" || ctx[volumeContextNamespace] != "team-a" {
 		t.Fatalf("volume context = %v", ctx)
 	}
-	want := append([]string{"default " + retyctest.RouteListSpaces, "default " + retyctest.RouteQuota}, creation...)
+	want := []string{
+		"default space ls",
+		"default user quota",
+		"default space create --title pvc-1 --storage-capacity 25GiB --versioning=false",
+	}
 	if got := f.calls(); strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("calls = %q, want %q", got, want)
-	}
-	body := f.created()
-	if body["title"] != "pvc-1" || body["storage_capacity"] != float64(25<<30) || body["versioning_enabled"] != false {
-		t.Fatalf("creation = %v", body)
 	}
 }
 
@@ -260,28 +186,23 @@ func TestCreateVolume_TenantSecretsAndDefaultVersioning(t *testing.T) {
 	f := newFakeRetyc(t)
 	s := f.controller(claim(map[string]string{AnnotationUID: "0", AnnotationGID: "0"}))
 	req := createRequest()
-	req.Secrets = f.secrets("tenant")
+	req.Secrets = machineSecrets("tenant")
 
 	if _, err := s.CreateVolume(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
 	calls := f.calls()
-	if last := calls[len(calls)-1]; last != "tenant "+retyctest.RouteCreateSpace {
+	// No mutable parameter: the CLI's default versioning applies.
+	if last := calls[len(calls)-1]; last != "tenant space create --title pvc-1 --storage-capacity 25GiB" {
 		t.Fatalf("calls = %q", calls)
-	}
-	// No mutable parameter: the API's default versioning applies.
-	body := f.created()
-	if _, ok := body["versioning_enabled"]; ok || body["storage_capacity"] != float64(25<<30) {
-		t.Fatalf("creation = %v", body)
 	}
 }
 
 func TestCreateVolume_ReusesAnExistingSpace(t *testing.T) {
 	f := newFakeRetyc(t)
-	f.space("default", api.Dataroom{ID: "dr-other", Title: "pvc-0"})
-	f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1"})
+	f.set("ls.json", `{"items":[{"id":"dr-other","title":"pvc-0"},{"id":"dr-1","title":"pvc-1"}]}`)
 	// The account is full, but the retried create needs no new slot.
-	f.srv.SetQuota("default", api.UserQuota{CountDataroom: 10, MaxCountDataroom: ptr(10)})
+	f.set("quota.json", `{"count_dataroom":10,"max_count_dataroom":10}`)
 	s := f.controller(claim(map[string]string{AnnotationUID: "1000"}))
 
 	resp, err := s.CreateVolume(context.Background(), createRequest())
@@ -301,7 +222,7 @@ func TestCreateVolume_ExistingSpaceCapacity(t *testing.T) {
 
 	// Reservation larger than requested: reused, the real capacity is reported.
 	f := newFakeRetyc(t)
-	f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1", StorageCapacity: ptr(int64(30 << 30))})
+	f.set("ls.json", `{"items":[{"id":"dr-1","title":"pvc-1","storage_capacity":32212254720}]}`)
 	resp, err := f.controller(ok).CreateVolume(context.Background(), createRequest())
 	if err != nil {
 		t.Fatal(err)
@@ -312,7 +233,7 @@ func TestCreateVolume_ExistingSpaceCapacity(t *testing.T) {
 
 	// Reservation smaller than requested: AlreadyExists, nothing is created or changed.
 	f = newFakeRetyc(t)
-	f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1", StorageCapacity: ptr(int64(1 << 30))})
+	f.set("ls.json", `{"items":[{"id":"dr-1","title":"pvc-1","storage_capacity":1073741824}]}`)
 	_, err = f.controller(ok).CreateVolume(context.Background(), createRequest())
 	wantCode(t, err, codes.AlreadyExists)
 	if got := f.calls(); len(got) != 1 {
@@ -321,7 +242,7 @@ func TestCreateVolume_ExistingSpaceCapacity(t *testing.T) {
 
 	// Reservation above limit_bytes: AlreadyExists too.
 	f = newFakeRetyc(t)
-	f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1", StorageCapacity: ptr(int64(30 << 30))})
+	f.set("ls.json", `{"items":[{"id":"dr-1","title":"pvc-1","storage_capacity":32212254720}]}`)
 	req := createRequest()
 	req.CapacityRange.LimitBytes = 26 << 30
 	_, err = f.controller(ok).CreateVolume(context.Background(), req)
@@ -384,7 +305,7 @@ func TestCreateVolume_RefusesBeforeCallingRetyc(t *testing.T) {
 			_, err := s.CreateVolume(context.Background(), req)
 			wantCode(t, err, tc.code)
 			if got := f.calls(); len(got) != 0 {
-				t.Fatalf("the API was called: %q", got)
+				t.Fatalf("the CLI ran: %q", got)
 			}
 		})
 	}
@@ -394,42 +315,38 @@ func TestCreateVolume_QuotaAndCLIErrors(t *testing.T) {
 	ok := claim(map[string]string{AnnotationUID: "1000"})
 
 	f := newFakeRetyc(t)
-	f.srv.SetQuota("default", api.UserQuota{CountDataroom: 10, MaxCountDataroom: ptr(10)})
+	f.set("quota.json", `{"count_dataroom":10,"max_count_dataroom":10}`)
 	_, err := f.controller(ok).CreateVolume(context.Background(), createRequest())
 	wantCode(t, err, codes.ResourceExhausted)
 
 	f = newFakeRetyc(t)
-	f.srv.Fail(retyctest.RouteCreateSpace, retyctest.Response{Status: 500, Detail: "plan storage exceeded"})
+	f.set("create.err", `{"error":"API error 500: plan storage exceeded","kind":"api_error","status":500}`)
 	_, err = f.controller(ok).CreateVolume(context.Background(), createRequest())
 	wantCode(t, err, codes.Internal)
 	if !strings.Contains(err.Error(), "plan storage exceeded") {
-		t.Fatalf("error = %v, want the API's message", err)
+		t.Fatalf("error = %v, want the CLI's message", err)
 	}
 
-	// A listing that is no JSON: an error of kind error.
 	f = newFakeRetyc(t)
-	f.srv.Fail(retyctest.RouteListSpaces, retyctest.Response{Status: 200, Body: "boom"})
+	f.set("ls.err", `{"error":"listing storage spaces: boom","kind":"error"}`)
 	_, err = f.controller(ok).CreateVolume(context.Background(), createRequest())
 	wantCode(t, err, codes.Internal)
 
-	// The API's refusals of a reservation, with and without X-Error-Code.
+	// The API's refusals of a reservation.
 	for _, tc := range []struct {
-		resp retyctest.Response
-		code codes.Code
+		msg, kind string
+		code      codes.Code
 	}{
-		{retyctest.Response{Status: 400, Detail: "Not enough storage left on your plan"}, codes.ResourceExhausted},
-		{retyctest.Response{Status: 400, Code: api.CodeStoragePlanExceeded, Detail: "x"}, codes.ResourceExhausted},
-		{
-			retyctest.Response{Status: 422, Detail: "Reserved storage capacity must be at least 21474836480 bytes"},
-			codes.OutOfRange,
-		},
-		{retyctest.Response{Status: 422, Code: api.CodeStorageCapacityTooSmall, Detail: "x"}, codes.OutOfRange},
-		{retyctest.Response{Status: 422, Detail: "title: field required"}, codes.InvalidArgument},
+		{`API error 400: {\"detail\":\"Not enough storage left on your plan\"}`, "plan_exceeded", codes.ResourceExhausted},
+		{`API error 422: {\"detail\":\"storage_capacity must be at least 21474836480 bytes\"}`, "capacity_too_small",
+			codes.OutOfRange},
+		{`API error 422: {\"detail\":\"title: field required\"}`, "invalid", codes.InvalidArgument},
 	} {
+		code := tc.code
 		f = newFakeRetyc(t)
-		f.srv.Fail(retyctest.RouteCreateSpace, tc.resp)
+		f.set("create.err", `{"error":"`+tc.msg+`","kind":"`+tc.kind+`"}`)
 		_, err = f.controller(ok).CreateVolume(context.Background(), createRequest())
-		wantCode(t, err, tc.code)
+		wantCode(t, err, code)
 		if !strings.Contains(err.Error(), "API error") {
 			t.Fatalf("error = %v, want the API's message", err)
 		}
@@ -449,37 +366,36 @@ func TestCreateVolume_CapacityFloor(t *testing.T) {
 	if got := resp.GetVolume().GetCapacityBytes(); got != MinSpaceCapacity {
 		t.Fatalf("capacity = %d, want %d", got, MinSpaceCapacity)
 	}
-	if got := f.created()["storage_capacity"]; got != float64(MinSpaceCapacity) {
-		t.Fatalf("storage_capacity = %v, want %d", got, MinSpaceCapacity)
+	if calls := f.calls(); calls[len(calls)-1] != "default space create --title pvc-1 --storage-capacity 20GiB" {
+		t.Fatalf("calls = %q", calls)
 	}
 
 	// A limit at the floor is met; no range, no reservation.
 	for _, tc := range []struct {
 		r    *csi.CapacityRange
-		want any
+		want string
 	}{
-		{&csi.CapacityRange{RequiredBytes: 1 << 30, LimitBytes: 20 << 30}, float64(20 << 30)},
-		{nil, nil},
+		{&csi.CapacityRange{RequiredBytes: 1 << 30, LimitBytes: 20 << 30}, " --storage-capacity 20GiB"},
+		{nil, ""},
 	} {
 		f = newFakeRetyc(t)
 		req.CapacityRange = tc.r
 		if _, err := f.controller(ok).CreateVolume(context.Background(), req); err != nil {
 			t.Fatal(err)
 		}
-		if got := f.created()["storage_capacity"]; got != tc.want {
-			t.Fatalf("range %v: storage_capacity = %v, want %v", tc.r, got, tc.want)
+		if calls := f.calls(); calls[len(calls)-1] != "default space create --title pvc-1"+tc.want {
+			t.Fatalf("range %v: calls = %q", tc.r, calls)
 		}
 	}
 }
 
 func TestControllerExpandVolume(t *testing.T) {
 	f := newFakeRetyc(t)
-	f.space("tenant", api.Dataroom{ID: "dr-1", Title: "pvc-1"})
 	s := f.controller()
 	resp, err := s.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
 		VolumeId:      "dr-1",
 		CapacityRange: &csi.CapacityRange{RequiredBytes: 20 << 30},
-		Secrets:       f.secrets("tenant"),
+		Secrets:       machineSecrets("tenant"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -487,189 +403,110 @@ func TestControllerExpandVolume(t *testing.T) {
 	if resp.GetCapacityBytes() != 20<<30 || resp.GetNodeExpansionRequired() {
 		t.Fatalf("response = %+v", resp)
 	}
-	if got := f.calls(); len(got) != 2 || got[1] != "tenant "+retyctest.RouteUpdateSpace {
+	if got := f.calls(); len(got) != 2 || got[1] != "tenant space set retyc://dr-1 --storage-capacity 20GiB -y" {
 		t.Fatalf("calls = %q", got)
 	}
-	path, body := f.updated()
-	if path != "/dataroom/dr-1" {
-		t.Fatalf("update of %s", path)
-	}
-	wantBody(t, body, map[string]any{"storage_capacity": float64(20 << 30)})
 
 	_, err = s.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{VolumeId: "dr-1"})
 	wantCode(t, err, codes.InvalidArgument)
 
-	f.srv.Fail(retyctest.RouteUpdateSpace, retyctest.Response{
-		Status: 400, Code: api.CodeStorageCapacityShrink, Detail: "a storage reservation can only be enlarged",
-	})
+	f.set("set.err", `{"error":"API error 400: a storage reservation can only be enlarged",`+
+		`"kind":"capacity_shrink","status":400}`)
 	_, err = s.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
 		VolumeId: "dr-1", CapacityRange: &csi.CapacityRange{RequiredBytes: 1 << 30},
 	})
 	wantCode(t, err, codes.OutOfRange)
 
-	f.srv.Fail(retyctest.RouteUpdateSpace, retyctest.Response{
-		Status: 404, Code: api.CodeDataroomNotFound, Detail: "Dataroom not found",
-	})
+	f.set("set.err", `{"error":"API error 404: {\"detail\":\"Dataroom not found\"}","kind":"not_found","status":404}`)
 	_, err = s.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
 		VolumeId: "dr-404", CapacityRange: &csi.CapacityRange{RequiredBytes: 1 << 30},
 	})
 	wantCode(t, err, codes.NotFound)
 
-	f.srv.Fail(retyctest.RouteUpdateSpace, retyctest.Response{
-		Status: 400, Detail: "Not enough storage left on your plan",
-	})
+	f.set("set.err", `{"error":"API error 400: {\"detail\":\"Not enough storage left on your plan\"}",`+
+		`"kind":"plan_exceeded","status":400}`)
 	_, err = s.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
 		VolumeId: "dr-1", CapacityRange: &csi.CapacityRange{RequiredBytes: 1 << 40},
 	})
 	wantCode(t, err, codes.ResourceExhausted)
 }
 
-// The kinds of the API's refusals decide the code, whatever the text says.
+// The kinds of the CLI's errors decide the code, whatever the text says.
 func TestCLIErrorKinds(t *testing.T) {
 	ok := claim(map[string]string{AnnotationUID: "1000"})
-	for name, tc := range map[string]struct {
-		// program fails the creation, the way the API refuses it.
-		program func(f *fakeRetyc)
-		code    codes.Code
-		message string
-	}{
-		"plan_exceeded": {
-			func(f *fakeRetyc) { f.failCreate(400, api.CodeStoragePlanExceeded) }, codes.ResourceExhausted, "API error 400",
-		},
-		"storage_exceeded": {
-			func(f *fakeRetyc) { f.failCreate(400, api.CodeStorageExceeded) }, codes.ResourceExhausted, "API error 400",
-		},
-		"capacity_too_small": {
-			func(f *fakeRetyc) { f.failCreate(400, api.CodeStorageCapacityTooSmall) }, codes.OutOfRange, "API error 400",
-		},
-		"capacity_shrink": {
-			func(f *fakeRetyc) { f.failCreate(400, api.CodeStorageCapacityShrink) }, codes.OutOfRange, "API error 400",
-		},
-		"invalid": {func(f *fakeRetyc) { f.failCreate(400, "") }, codes.InvalidArgument, "API error 400"},
-		// A machine's 401, even after a new token: the account is refused.
-		"auth_required": {
-			func(f *fakeRetyc) { f.failCreate(401, "") }, codes.FailedPrecondition, "Organization > Machines",
-		},
-		// The account has no active key: its configuration is refused.
-		"config": {
-			func(f *fakeRetyc) { f.srv.SetActiveKey("default", "") }, codes.FailedPrecondition, "configuration is refused",
-		},
-		"cli_too_old":  {func(f *fakeRetyc) { f.failCreate(426, "") }, codes.FailedPrecondition, "too old"},
-		"forbidden":    {func(f *fakeRetyc) { f.failCreate(403, "") }, codes.PermissionDenied, "API error 403"},
-		"rate_limited": {func(f *fakeRetyc) { f.failCreate(429, "") }, codes.Unavailable, "429"},
-		"api_error":    {func(f *fakeRetyc) { f.failCreate(500, "") }, codes.Internal, "API error 500"},
-		"error": {
-			func(f *fakeRetyc) {
-				f.srv.Fail(retyctest.RouteCreateSpace, retyctest.Response{Status: 201, Body: "not json"})
-			}, codes.Internal, "decoding response",
-		},
+	stderr := func(kind string) string {
+		return `{"error":"API error 400: {\"detail\":\"something\"}","kind":"` + kind + `","status":400}`
+	}
+	for kind, code := range map[string]codes.Code{
+		"plan_exceeded":      codes.ResourceExhausted,
+		"storage_exceeded":   codes.ResourceExhausted,
+		"capacity_too_small": codes.OutOfRange,
+		"capacity_shrink":    codes.OutOfRange,
+		"invalid":            codes.InvalidArgument,
+		"auth_required":      codes.FailedPrecondition,
+		"unauthenticated":    codes.FailedPrecondition,
+		"config":             codes.FailedPrecondition,
+		"cli_too_old":        codes.FailedPrecondition,
+		"forbidden":          codes.PermissionDenied,
+		"rate_limited":       codes.Unavailable,
+		"api_error":          codes.Internal,
+		"error":              codes.Internal,
+		"some_future_kind":   codes.Internal,
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(kind, func(t *testing.T) {
 			f := newFakeRetyc(t)
-			tc.program(f)
+			f.set("create.err", stderr(kind))
 			_, err := f.controller(ok).CreateVolume(context.Background(), createRequest())
-			wantCode(t, err, tc.code)
-			if !strings.Contains(err.Error(), tc.message) {
-				t.Fatalf("error = %v, want %q", err, tc.message)
+			wantCode(t, err, code)
+			if !strings.Contains(err.Error(), "API error 400") {
+				t.Fatalf("error = %v, want the CLI's message", err)
 			}
 		})
 	}
 
 	// The listing, the quota and the delete go through the same mapping.
 	f := newFakeRetyc(t)
-	f.srv.Refuse("default", true)
+	f.set("ls.err", `{"error":"not logged in: run retyc auth login","kind":"auth_required"}`)
 	_, err := f.controller(ok).CreateVolume(context.Background(), createRequest())
 	wantCode(t, err, codes.FailedPrecondition)
 	if !strings.Contains(err.Error(), "Organization > Machines") {
 		t.Fatalf("error = %v, want a hint on the machine account", err)
 	}
 	f = newFakeRetyc(t)
-	f.srv.Fail(retyctest.RouteQuota, retyctest.Response{Status: 426, Detail: "upgrade"})
+	f.set("quota.err", `{"error":"API error 426: upgrade","kind":"cli_too_old","status":426}`)
 	_, err = f.controller(ok).CreateVolume(context.Background(), createRequest())
 	wantCode(t, err, codes.FailedPrecondition)
 	if !strings.Contains(err.Error(), "too old") {
 		t.Fatalf("error = %v, want a hint on the CLI version", err)
 	}
 	f = newFakeRetyc(t)
-	f.srv.Fail(retyctest.RouteDeleteSpace, retyctest.Response{
-		Status: 404, Code: api.CodeDataroomNotFound, Detail: "Dataroom not found",
-	})
-	s := f.controller()
+	f.set("rm.err", `{"error":"deleting storage space: API error 404: {\"detail\":\"Dataroom not found\"}",`+
+		`"kind":"not_found","status":404,"detail":"Dataroom not found"}`)
 	deleteVolume := func() error {
-		_, err := s.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: "dr-1"})
+		_, err := f.controller().DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: "dr-1"})
 
 		return err
 	}
 	if err := deleteVolume(); err != nil {
 		t.Fatalf("DeleteVolume of a storage space gone: %v", err)
 	}
-	f.srv.Fail(retyctest.RouteDeleteSpace, retyctest.Response{Status: 429, Detail: "slow down"})
+	f.set("rm.err", `{"error":"API error 429: slow down","kind":"rate_limited","status":429}`)
 	wantCode(t, deleteVolume(), codes.Unavailable)
 
-	// A kind wins over the text: an error whose text tells a missing storage space is no missing
-	// storage space.
-	f.srv.Fail(retyctest.RouteDeleteSpace, retyctest.Response{Status: 500, Detail: "Dataroom not found"})
+	// A kind wins over the text: a 404 the CLI classifies as something else is no missing storage space.
+	f.set("rm.err", `{"error":"deleting storage space: API error 404: x","kind":"api_error","status":404}`)
 	wantCode(t, deleteVolume(), codes.Internal)
 
-	// The delete reaches the API, as the volume's identity.
-	f.srv.Clear(retyctest.RouteDeleteSpace)
-	f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1"})
-	if err := deleteVolume(); err != nil {
-		t.Fatal(err)
-	}
-	if calls := f.calls(); calls[len(calls)-1] != "default "+retyctest.RouteDeleteSpace {
-		t.Fatalf("calls = %q", calls)
-	}
-	if _, _, _, found := f.srv.Space("dr-1"); found {
-		t.Fatal("the storage space was not deleted")
-	}
-
 	f = newFakeRetyc(t)
-	f.srv.Fail(retyctest.RouteUpdateSpace, retyctest.Response{Status: 404, Detail: "x"})
+	f.set("set.err", `{"error":"updating storage space: API error 404: x","kind":"not_found","status":404}`)
 	_, err = f.controller().ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
 		VolumeId: "dr-404", CapacityRange: &csi.CapacityRange{RequiredBytes: 30 << 30},
 	})
 	wantCode(t, err, codes.NotFound)
 }
 
-// failCreate makes the creation of a storage space answer status, with code as X-Error-Code.
-func (f *fakeRetyc) failCreate(status int, code string) {
-	f.srv.Fail(retyctest.RouteCreateSpace, retyctest.Response{Status: status, Code: code, Detail: "something"})
-}
-
-// apiError maps every kind, those the fake API cannot produce included.
-func TestAPIErrorKinds(t *testing.T) {
-	for kind, code := range map[string]codes.Code{
-		retycclient.KindPlanExceeded:     codes.ResourceExhausted,
-		retycclient.KindStorageExceeded:  codes.ResourceExhausted,
-		retycclient.KindCapacityTooSmall: codes.OutOfRange,
-		retycclient.KindCapacityShrink:   codes.OutOfRange,
-		retycclient.KindInvalid:          codes.InvalidArgument,
-		retycclient.KindAuthRequired:     codes.FailedPrecondition,
-		retycclient.KindUnauthenticated:  codes.FailedPrecondition,
-		retycclient.KindConfig:           codes.FailedPrecondition,
-		retycclient.KindCLITooOld:        codes.FailedPrecondition,
-		retycclient.KindForbidden:        codes.PermissionDenied,
-		retycclient.KindRateLimited:      codes.Unavailable,
-		retycclient.KindAPIError:         codes.Internal,
-		retycclient.KindError:            codes.Internal,
-		retycclient.KindNotFound:         codes.Internal,
-		"some_future_kind":               codes.Internal,
-	} {
-		err := apiError(&retycclient.Error{Op: "op", Kind: kind, Message: "API error 400: something"}, "doing")
-		if status.Code(err) != code || !strings.Contains(err.Error(), "API error 400") {
-			t.Errorf("%s: %v, want code %s", kind, err, code)
-		}
-	}
-	// A not found becomes NotFound on an update only.
-	if err := updateError("dr-1", &retycclient.Error{Kind: retycclient.KindGone}); status.Code(err) != codes.NotFound {
-		t.Errorf("updateError of gone = %v", err)
-	}
-}
-
 func TestControllerExpandVolume_CapacityFloor(t *testing.T) {
 	f := newFakeRetyc(t)
-	f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1"})
 	s := f.controller()
 	resp, err := s.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
 		VolumeId: "dr-1", CapacityRange: &csi.CapacityRange{RequiredBytes: 5 << 30},
@@ -680,11 +517,9 @@ func TestControllerExpandVolume_CapacityFloor(t *testing.T) {
 	if resp.GetCapacityBytes() != MinSpaceCapacity {
 		t.Fatalf("capacity = %d, want %d", resp.GetCapacityBytes(), MinSpaceCapacity)
 	}
-	if calls := f.calls(); calls[len(calls)-1] != "default "+retyctest.RouteUpdateSpace {
+	if calls := f.calls(); calls[len(calls)-1] != "default space set retyc://dr-1 --storage-capacity 20GiB -y" {
 		t.Fatalf("calls = %q", calls)
 	}
-	_, body := f.updated()
-	wantBody(t, body, map[string]any{"storage_capacity": float64(MinSpaceCapacity)})
 	_, err = s.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
 		VolumeId: "dr-1", CapacityRange: &csi.CapacityRange{RequiredBytes: 5 << 30, LimitBytes: 10 << 30},
 	})
@@ -693,9 +528,9 @@ func TestControllerExpandVolume_CapacityFloor(t *testing.T) {
 
 func TestControllerExpandVolume_AlreadyReserved(t *testing.T) {
 	f := newFakeRetyc(t)
-	f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1", StorageCapacity: ptr(int64(20 << 30))})
+	f.set("ls.json", `{"items":[{"id":"dr-1","title":"pvc-1","storage_capacity":21474836480}]}`)
 	s := f.controller()
-	// Equal and smaller requests succeed without an update, reporting the real reservation.
+	// Equal and smaller requests succeed without `set`, reporting the real reservation.
 	for _, required := range []int64{20 << 30, 10 << 30} {
 		resp, err := s.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
 			VolumeId: "dr-1", CapacityRange: &csi.CapacityRange{RequiredBytes: required},
@@ -708,8 +543,8 @@ func TestControllerExpandVolume_AlreadyReserved(t *testing.T) {
 		}
 	}
 	for _, c := range f.calls() {
-		if strings.HasSuffix(c, retyctest.RouteUpdateSpace) {
-			t.Fatalf("updated: %q", f.calls())
+		if strings.Contains(c, "space set") {
+			t.Fatalf("set ran: %q", f.calls())
 		}
 	}
 }
@@ -744,8 +579,8 @@ func TestControllerUpdates_TenantSecrets(t *testing.T) {
 			s.IdentityDir = t.TempDir()
 			wantCode(t, op(s, nil), codes.FailedPrecondition)
 
-			if got := f.srv.Requests(); len(got) != 0 {
-				t.Fatalf("the API was called: %+v", got)
+			if got := f.calls(); len(got) != 0 {
+				t.Fatalf("the CLI ran: %q", got)
 			}
 		})
 	}
@@ -753,7 +588,6 @@ func TestControllerUpdates_TenantSecrets(t *testing.T) {
 
 func TestControllerModifyVolume(t *testing.T) {
 	f := newFakeRetyc(t)
-	f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1"})
 	s := f.controller()
 	ctx := context.Background()
 
@@ -765,17 +599,12 @@ func TestControllerModifyVolume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := f.calls(); len(got) != 1 || got[0] != "default "+retyctest.RouteUpdateSpace {
+	if got := f.calls(); len(got) != 1 || got[0] != "default space set retyc://dr-1 --versioning=false -y" {
 		t.Fatalf("calls = %q", got)
 	}
-	path, body := f.updated()
-	if path != "/dataroom/dr-1" {
-		t.Fatalf("update of %s", path)
-	}
-	wantBody(t, body, map[string]any{"versioning_enabled": false})
 
 	// No versioning parameter: nothing the driver manages changes, so OK (the resizer then
-	// settles the claim) and the API is not called.
+	// settles the claim) and the CLI does not run.
 	if _, err := s.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{VolumeId: "dr-1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -788,7 +617,7 @@ func TestControllerModifyVolume(t *testing.T) {
 	})
 	wantCode(t, err, codes.InvalidArgument)
 
-	f.srv.Fail(retyctest.RouteUpdateSpace, retyctest.Response{Status: 500, Detail: "boom"})
+	f.set("set.err", `{"error":"API error 500: boom","kind":"api_error","status":500}`)
 	_, err = s.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{
 		VolumeId: "dr-1", MutableParameters: map[string]string{versioningParameter: "true"},
 	})
@@ -899,12 +728,12 @@ func TestCreateVolume_TenantClassWithoutSecrets(t *testing.T) {
 		}
 	}
 	if n := len(f.calls()); n != before {
-		t.Fatalf("the API was called %d times for a refused request", n-before)
+		t.Fatalf("the CLI ran %d times for a refused request", n-before)
 	}
 
 	// With the tenant's secrets: accepted.
 	req := createRequest()
-	req.Secrets = f.secrets("tenant-key")
+	req.Secrets = machineSecrets("tenant-key")
 	if _, err := s.CreateVolume(ctx, req); err != nil {
 		t.Fatalf("with secrets: %v", err)
 	}

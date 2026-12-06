@@ -1,6 +1,6 @@
 # Enroller of the RetycIdentities: a single replica (no leader election), replaced rather than
 # rolled so that two never run the same enrollment. Non-root with a read-only root filesystem: the
-# enrollments' 0700 directories are on the in-memory /tmp.
+# CLI only writes in HOME and its 0700 temporary directories, both on the in-memory /tmp.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

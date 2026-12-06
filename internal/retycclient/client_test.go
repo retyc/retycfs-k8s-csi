@@ -1,929 +1,431 @@
 package retycclient
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"net/http"
 	"os"
-	"path/filepath"
+	"os/exec"
+	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/retyc/retyc-cli/core/api"
-	"github.com/retyc/retyc-cli/core/auth"
-	"github.com/retyc/retyc-cli/core/config"
-	"github.com/retyc/retyc-cli/core/crypto"
-	"github.com/retyc/retyc-cli/core/service"
-
 	"github.com/retyc/retycfs-k8s-csi/internal/identity"
-	"github.com/retyc/retycfs-k8s-csi/internal/retycclient/retyctest"
 )
 
-// newClient returns a client of srv, with opts applied.
-func newClient(t *testing.T, srv *retyctest.Server, opts ...func(*Options)) *Client {
-	t.Helper()
-	o := Options{BaseURL: srv.URL(), Transport: srv.Client(), UserAgent: UserAgent("test"), RetryMaxAttempts: 1}
-	for _, f := range opts {
-		f(&o)
+func TestParseStderrError_NonJSONFallsBackToCleanText(t *testing.T) {
+	got := parseStderrError([]byte("\r\x1b[K\x1b[36m⠋\x1b[0mpanic: something broke\n"))
+	// Escape sequences and \r are gone; the spinner's braille glyph is plain text and may stay.
+	if !strings.Contains(got.Error, "panic: something broke") || strings.ContainsAny(got.Error, "\x1b\r") {
+		t.Fatalf("got %q", got.Error)
 	}
-	c, err := New(o)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	return c
-}
-
-// fixture is a fake with one identity "m1" and a client calling as it.
-func fixture(t *testing.T) (*retyctest.Server, *retyctest.Identity, *Client) {
-	t.Helper()
-	srv := retyctest.New(t)
-	id := srv.NewIdentity(t, "m1")
-
-	return srv, id, newClient(t, srv).WithIdentity(id.Creds)
-}
-
-func ptr[T any](v T) *T { return &v }
-
-// routes returns the routes of the API requests received.
-func routes(srv *retyctest.Server) []string {
-	var out []string
-	for _, r := range srv.APIRequests() {
-		out = append(out, r.Route)
-	}
-
-	return out
-}
-
-func TestNewRequiresBaseURL(t *testing.T) {
-	for _, u := range []string{"", "api.example.com", "ftp://api.example.com", "https://"} {
-		if _, err := New(Options{BaseURL: u}); err == nil {
-			t.Errorf("New with base URL %q succeeded", u)
-		}
+	if got.Kind != "" || got.Status != 0 || got.Detail != "" {
+		t.Fatalf("no JSON object: %+v", got)
 	}
 }
 
-// classify keeps the core's error, its status, code and detail, and the predicates branch on the
-// kind only.
-func TestClassify(t *testing.T) {
-	httpErr := func(status int, code, body string) error {
-		return fmt.Errorf("doing it: %w", &api.HTTPError{Status: status, Code: code, Body: body})
+// Stderr of the CLI on a refusal of the API: a text warning, then the error object as the last
+// line, its message embedding the API's own JSON body.
+const structuredStderr = "warning: something worth telling\n" +
+	`{"error":"updating storage space: API error 400: {\"detail\":\"A reservation can only be enlarged\"}",` +
+	`"kind":"capacity_shrink","status":400,"detail":"A reservation can only be enlarged"}` + "\n"
+
+func TestParseStderrError_Structured(t *testing.T) {
+	got := parseStderrError([]byte(structuredStderr))
+	want := stderrError{
+		Error:  `updating storage space: API error 400: {"detail":"A reservation can only be enlarged"}`,
+		Kind:   KindCapacityShrink,
+		Status: 400,
+		Detail: "A reservation can only be enlarged",
 	}
-	type preds struct {
-		notFound, exhausted, capacity, shrink, validation, refused, config, conflict, forbidden, rate, old bool
+	if got != want {
+		t.Fatalf("parseStderrError:\n got %+v\nwant %+v", got, want)
 	}
+}
+
+// TestKinds checks that the predicates branch on the kind, whatever the text says, and never on the
+// text.
+func TestKinds(t *testing.T) {
+	kinded := func(kind, msg string) error { return &Error{Kind: kind, Message: msg} }
+	type preds struct{ notFound, exhausted, capacity, shrink, validation, auth, config, rate, old, forbidden bool }
 	check := func(err error) preds {
 		return preds{
 			IsNotFound(err), IsStorageExhausted(err), IsCapacityRefused(err), IsNotEnlarged(err), IsValidation(err),
-			IsMachineRefused(err), IsConfig(err), IsConflict(err), IsForbidden(err), IsRateLimited(err), IsCLITooOld(err),
+			IsMachineRefused(err), IsConfig(err), IsRateLimited(err), IsCLITooOld(err), IsForbidden(err),
 		}
 	}
 	for _, tc := range []struct {
-		name string
 		err  error
-		kind string
 		want preds
 	}{
-		{"machine 401", httpErr(401, "", ""), KindAuthRequired, preds{refused: true}},
-		{"idp refusal", fmt.Errorf("x: %w", auth.ErrMachineRevoked), KindAuthRequired, preds{refused: true}},
-		{"machine config", fmt.Errorf("%w: bad", config.ErrMachineConfig), KindConfig, preds{config: true}},
-		// A plan without machine accounts: told forbidden, still a configuration refusal.
-		{
-			"plan without machines", fmt.Errorf("%w: %w", config.ErrMachineConfig, &api.HTTPError{Status: 403}),
-			KindForbidden, preds{config: true, forbidden: true},
-		},
-		{
-			"404", httpErr(404, api.CodeDataroomNotFound, `{"detail":"Dataroom not found"}`),
-			KindNotFound, preds{notFound: true},
-		},
-		{"410", httpErr(410, "", ""), KindGone, preds{notFound: true}},
-		{"409", httpErr(409, "", ""), KindConflict, preds{conflict: true}},
-		{"403", httpErr(403, "", ""), KindForbidden, preds{forbidden: true}},
-		{"423", httpErr(423, "", ""), KindLocked, preds{}},
-		{"426", httpErr(426, "", ""), KindCLITooOld, preds{old: true}},
-		{"plan code", httpErr(400, api.CodeStoragePlanExceeded, ""), KindPlanExceeded, preds{exhausted: true}},
-		{
-			"plan legacy", httpErr(400, "", `{"detail":"Not enough storage left on your plan"}`),
-			KindPlanExceeded, preds{exhausted: true},
-		},
-		{"storage code", httpErr(400, api.CodeStorageExceeded, ""), KindStorageExceeded, preds{exhausted: true}},
-		{"too small", httpErr(422, api.CodeStorageCapacityTooSmall, ""), KindCapacityTooSmall, preds{capacity: true}},
-		{"shrink", httpErr(400, api.CodeStorageCapacityShrink, ""), KindCapacityShrink, preds{shrink: true}},
-		{"400", httpErr(400, "", `{"detail":"no"}`), KindInvalid, preds{validation: true}},
-		{"422", httpErr(422, "", `{"detail":[{"msg":"a"}]}`), KindInvalid, preds{validation: true}},
-		{"rate limit", &api.RateLimitError{Last: &api.HTTPError{Status: 429}}, KindRateLimited, preds{rate: true}},
-		{"500", httpErr(500, "", "oops"), KindAPIError, preds{}},
-		// The text is never read: a 500 whose body says a refusal stays an API error.
-		{"500 lying", httpErr(500, "", `{"detail":"A reservation can only be enlarged"}`), KindAPIError, preds{}},
-		{"plain", errors.New("boom"), KindError, preds{}},
-		{"denied", service.ErrEnrollmentDenied, KindEnrollmentDenied, preds{}},
-		{"expired", service.ErrEnrollmentExpired, KindEnrollmentExpired, preds{}},
+		{kinded(KindNotFound, "deleting storage space: API error 404: x"), preds{notFound: true}},
+		{kinded(KindPlanExceeded, "API error 400: x"), preds{exhausted: true}},
+		{kinded(KindStorageExceeded, "uploading: x"), preds{exhausted: true}},
+		{kinded(KindCapacityTooSmall, "API error 422: x"), preds{capacity: true}},
+		{kinded(KindCapacityShrink, "API error 400: x"), preds{shrink: true}},
+		{kinded(KindInvalid, "API error 422: x"), preds{validation: true}},
+		{kinded(KindAuthRequired, "not logged in"), preds{auth: true}},
+		{kinded(KindUnauthenticated, "API error 401: x"), preds{auth: true}},
+		{kinded(KindConfig, "machine account configuration"), preds{config: true}},
+		// Without a kind (no JSON on stderr), the exit code; a denied enrollment exits 78 but is no configuration error.
+		{&Error{ExitCode: ExitMachineRefused}, preds{auth: true}},
+		{&Error{ExitCode: ExitConfig}, preds{config: true}},
+		{&Error{ExitCode: ExitConfig, Kind: KindEnrollmentDenied}, preds{}},
+		{kinded(KindRateLimited, "API error 429: x"), preds{rate: true}},
+		{kinded(KindCLITooOld, "API error 426: x"), preds{old: true}},
+		{kinded(KindForbidden, "API error 403: x"), preds{forbidden: true}},
+		// The text is never read.
+		{kinded("api_error", `API error 404: {"detail":"Not enough storage left, can only be enlarged"}`),
+			preds{}},
+		{kinded(KindInvalid, `API error 422: storage_capacity must be at least 21474836480 bytes`),
+			preds{validation: true}},
+		// An unknown kind reads as a plain error.
+		{kinded("brand_new_kind", "API error 404: x"), preds{}},
+		{kinded(KindGone, "API error 410: x"), preds{notFound: true}},
+		// Without a kind, nothing matches.
+		{kinded("", `updating storage space: API error 404: {"detail":"Dataroom not found"}`), preds{}},
+		{kinded("", `API error 400: a storage reservation can only be enlarged`), preds{}},
+		{kinded("", `API error 422: storage_capacity must be at least 21474836480 bytes`), preds{}},
+		{kinded("", `API error 400: {"detail":"Not enough storage left on your plan"}`), preds{}},
+		{errors.New("API error 404: not a retyc error"), preds{}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := classify("op", tc.err)
-			e, ok := errors.AsType[*Error](err)
-			if !ok {
-				t.Fatalf("classify = %T", err)
-			}
-			if e.Kind != tc.kind || e.Op != "op" || e.Message != tc.err.Error() || !errors.Is(err, tc.err) {
-				t.Fatalf("classify = %+v, want kind %s", e, tc.kind)
-			}
-			if got := check(err); got != tc.want {
-				t.Fatalf("predicates = %+v, want %+v", got, tc.want)
-			}
-			if got, want := errors.Is(err, ErrEnrollmentDenied), tc.kind == KindEnrollmentDenied; got != want {
-				t.Errorf("Is(ErrEnrollmentDenied) = %v", got)
-			}
-			if got, want := errors.Is(err, ErrEnrollmentExpired), tc.kind == KindEnrollmentExpired; got != want {
-				t.Errorf("Is(ErrEnrollmentExpired) = %v", got)
-			}
-		})
-	}
-
-	// Status, code and detail of an API refusal.
-	err := classify("op", httpErr(400, api.CodeStorageCapacityShrink, `{"detail":"only larger"}`))
-	if e, _ := errors.AsType[*Error](err); e.Status != 400 || e.Code != api.CodeStorageCapacityShrink ||
-		e.Detail != "only larger" || !strings.HasPrefix(e.Error(), "retyc op: ") {
-		t.Fatalf("error = %+v", e)
-	}
-	// A 422's detail is its messages.
-	err = classify("op", httpErr(422, "", `{"detail":[{"msg":"a"},{"msg":"b"}]}`))
-	if e, _ := errors.AsType[*Error](err); e.Detail != "a; b" {
-		t.Fatalf("detail = %q", e.Detail)
-	}
-	// nil stays nil, an *Error is kept as is.
-	if classify("op", nil) != nil {
-		t.Fatal("classify(nil) != nil")
-	}
-	orig := &Error{Op: "first", Kind: KindNotFound}
-	if got := classify("second", fmt.Errorf("w: %w", orig)); got != orig {
-		t.Fatalf("classify of an *Error = %v", got)
-	}
-	// A kind unknown here matches no predicate.
-	if err := (&Error{Kind: "some_future_kind"}); IsNotFound(err) || IsConfig(err) || IsMachineRefused(err) {
-		t.Fatal("an unknown kind matches a predicate")
+		if got := check(tc.err); got != tc.want {
+			t.Errorf("%+v: got %+v, want %+v", tc.err, got, tc.want)
+		}
 	}
 }
 
-func TestCreateSpace(t *testing.T) {
-	srv, id, c := fixture(t)
-	res, err := c.CreateSpace(context.Background(), "pvc-1", ptr(int64(25<<30)), ptr(false))
-	if err != nil {
+// TestRun_FakeBinary drives run() through a shell stand-in for retyc so the exec/decode path is
+// covered without network or credentials.
+func TestRun_FakeBinary(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	dir := t.TempDir()
+	fake := dir + "/retyc"
+	script := `#!/bin/sh
+# $1 is always --json
+case "$2 $3" in
+  "space create")    printf '{"id":"dr-1","title":"%s"}\n' "$5" ;;
+  "space ls")        printf '{"items":[{"id":"dr-1","title":"a"}],"total":30,"page":1,"pages":2}\n' ;;
+  "auth status")
+    if [ -n "$RETYC_TOKEN" ]; then echo '{"error":"mixed","kind":"config"}' >&2; exit 78; fi
+    if [ "$(cat "$RETYC_MACHINE_DIR/client.key" 2>/dev/null)" = "good" ]; then printf '{"authenticated":true}\n'
+    elif [ -n "$RETYC_MACHINE_DIR" ]; then printf '{"authenticated":false,"reason":"machine_revoked"}\n'
+    else printf '{"authenticated":false,"reason":"no_token"}\n'; fi ;;
+  "space rm")
+    printf '{"error":"deleting storage space: API error 404: {\\"detail\\":\\"Dataroom not found\\"}",' >&2
+    printf '"kind":"not_found","status":404,"detail":"Dataroom not found"}\n' >&2
+    exit 1 ;;
+  "space set")
+    printf '{"error":"API error 429: slow down","kind":"rate_limited","status":429}\n' >&2
+    exit 1 ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+`
+	//nolint:gosec // G306: the fixture is a script and must be executable
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	d, _, _, ok := srv.Space(res.ID)
-	if !ok || res.Title != "pvc-1" || d.Title != "pvc-1" || *d.StorageCapacity != 25<<30 || *d.VersioningEnabled {
-		t.Fatalf("created %+v, stored %+v", res, d)
-	}
-	// Active key, organization key (404: none), then the creation.
-	want := []string{retyctest.RouteActiveKey, retyctest.RouteServiceAccount, retyctest.RouteCreateSpace}
-	if got := routes(srv); strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Fatalf("routes = %q, want %q", got, want)
-	}
-	// The session key opens with the machine's key.
-	if _, err := crypto.DecryptToString(d.SessionPrivateKeyEnc, id.Age); err != nil {
-		t.Fatalf("session key: %v", err)
+	c := New(fake, nil)
+	ctx := context.Background()
+
+	created, err := c.CreateSpace(ctx, "pvc-x", nil, nil)
+	if err != nil || created.ID != "dr-1" || created.Title != "pvc-x" {
+		t.Fatalf("CreateSpace: %+v, %v", created, err)
 	}
 
-	// Nil settings are not sent.
-	srv.ResetLog()
-	if _, err := c.CreateSpace(context.Background(), "pvc-2", nil, nil); err != nil {
-		t.Fatal(err)
+	list, err := c.ListSpaces(ctx)
+	if err != nil || len(list.Items) != 1 {
+		t.Fatalf("ListSpaces: %+v, %v", list, err)
 	}
-	reqs := srv.APIRequests()
-	var body map[string]any
-	if err := json.Unmarshal(reqs[len(reqs)-1].Body, &body); err != nil {
-		t.Fatal(err)
+
+	machine := func(key string) *identity.Credentials {
+		return &identity.Credentials{Files: map[string][]byte{
+			identity.ClientKeyFile: []byte(key), identity.AgeKeyFile: []byte("age"), identity.MachineFile: []byte("{}"),
+		}}
 	}
-	if _, ok := body["storage_capacity"]; ok {
-		t.Errorf("storage_capacity sent: %v", body)
+	// A token inherited from the driver's environment is never passed along with the machine account.
+	inherited := New(fake, []string{"RETYC_TOKEN=stale", "PATH=" + os.Getenv("PATH")})
+	inherited.TempDir = t.TempDir()
+	if err := inherited.WithIdentity(machine("good")).AuthStatusCheck(ctx); err != nil {
+		t.Fatalf("AuthStatusCheck authenticated: %v", err)
 	}
-	if _, ok := body["versioning_enabled"]; ok {
-		t.Errorf("versioning_enabled sent: %v", body)
+	err = inherited.WithIdentity(machine("disabled")).AuthStatusCheck(ctx)
+	if !IsMachineRefused(err) {
+		t.Fatalf("AuthStatusCheck of a refused machine must be ErrMachineRefused, got %v", err)
+	}
+	if err := inherited.AuthStatusCheck(ctx); err == nil || !strings.Contains(err.Error(), "no_token") {
+		t.Fatalf("WithIdentity must not modify the original client: %v", err)
+	}
+	if left, _ := os.ReadDir(inherited.TempDir); len(left) != 0 {
+		t.Fatalf("the identity directories must be removed, found %v", left)
+	}
+
+	_, err = c.DeleteSpace(ctx, "dr-404")
+	if !IsNotFound(err) {
+		t.Fatalf("DeleteSpace: expected not-found, got %v", err)
+	}
+
+	capacity := int64(20 << 30)
+	err = c.UpdateSpace(ctx, "dr-1", &capacity, nil)
+	var cliErr *Error
+	if !errors.As(err, &cliErr) || cliErr.Kind != KindRateLimited || cliErr.Status != 429 || !IsRateLimited(err) ||
+		cliErr.Message != "API error 429: slow down" {
+		t.Fatalf("UpdateSpace: want a rate_limited *Error, got %#v", err)
 	}
 }
 
-// With an organization key, the session key is encrypted for it too.
-func TestCreateSpaceOrganizationKey(t *testing.T) {
-	srv, _, c := fixture(t)
-	org, err := crypto.GenerateKeyPair()
-	if err != nil {
+// argsRecorder writes a shell stand-in for retyc that appends its arguments to a log file, then
+// prints output on stdout (code 0) or on stderr (any other code) and exits with code. It returns
+// the client and a function reading the logged command lines.
+func argsRecorder(t *testing.T, output string, code int) (*Client, func() []string) {
+	t.Helper()
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	dir := t.TempDir()
+	log := dir + "/args"
+	if err := os.WriteFile(dir+"/output", []byte(output+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	srv.SetOrganizationKey(org)
-	res, err := c.CreateSpace(context.Background(), "pvc-1", nil, nil)
-	if err != nil {
+	script := "#!/bin/sh\necho \"$*\" >> " + log + "\n"
+	if code == 0 {
+		script += "cat " + dir + "/output\n"
+	} else {
+		script += "cat " + dir + "/output >&2\nexit " + strconv.Itoa(code) + "\n"
+	}
+	//nolint:gosec // G306: the fixture is a script and must be executable
+	if err := os.WriteFile(dir+"/retyc", []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	d, _, _, _ := srv.Space(res.ID)
-	if _, err := crypto.DecryptToString(d.SessionPrivateKeyEnc, org); err != nil {
-		t.Fatalf("the organization key does not open the space: %v", err)
+
+	return New(dir+"/retyc", nil), func() []string {
+		data, err := os.ReadFile(log) //nolint:gosec // G304: test fixture path
+		if err != nil {
+			return nil
+		}
+
+		return strings.Split(strings.TrimSpace(string(data)), "\n")
 	}
 }
 
-func TestCreateSpaceErrors(t *testing.T) {
-	srv, id, c := fixture(t)
-	srv.Fail(retyctest.RouteCreateSpace, retyctest.Response{
-		Status: 400, Code: api.CodeStoragePlanExceeded, Detail: "Not enough storage left",
-	})
-	_, err := c.CreateSpace(context.Background(), "pvc-1", ptr(int64(1<<40)), nil)
-	if !IsStorageExhausted(err) {
-		t.Fatalf("error = %v, want storage exhausted", err)
+func TestCreateSpace_SendsCapacityAndVersioning(t *testing.T) {
+	c, calls := argsRecorder(t, `{"id":"dr-1","title":"pvc-x"}`, 0)
+	capacity, versioning := int64(10<<30), false
+	if _, err := c.CreateSpace(context.Background(), "pvc-x", &capacity, &versioning); err != nil {
+		t.Fatal(err)
 	}
-	if e, _ := errors.AsType[*Error](err); e.Op != "space create" || e.Status != 400 ||
-		e.Detail != "Not enough storage left" {
-		t.Fatalf("error = %+v", e)
-	}
-
-	// An account without active key is a configuration error.
-	srv.Clear(retyctest.RouteCreateSpace)
-	srv.SetActiveKey(id.ClientID, "")
-	if _, err := c.CreateSpace(context.Background(), "pvc-1", nil, nil); !IsConfig(err) {
-		t.Fatalf("error = %v, want config", err)
+	want := "--json space create --title pvc-x --storage-capacity 10GiB --versioning=false"
+	if got := calls(); len(got) != 1 || got[0] != want {
+		t.Fatalf("calls = %q, want %q", got, want)
 	}
 }
 
 func TestUpdateSpace(t *testing.T) {
-	srv, id, c := fixture(t)
+	c, calls := argsRecorder(t, `{"id":"dr-1"}`, 0)
 	ctx := context.Background()
-	d := srv.AddSpace(t, id.ClientID, api.Dataroom{Title: "pvc-1", StorageCapacity: ptr(int64(20 << 30))})
-
-	if err := c.UpdateSpace(ctx, d.ID, ptr(int64(30<<30)), ptr(false)); err != nil {
+	capacity, versioning := int64(1500<<20), true
+	if err := c.UpdateSpace(ctx, "dr-1", &capacity, nil); err != nil {
 		t.Fatal(err)
 	}
-	got, _, _, _ := srv.Space(d.ID)
-	if *got.StorageCapacity != 30<<30 || *got.VersioningEnabled {
-		t.Fatalf("stored %+v", got)
-	}
-	reqs := srv.APIRequests()
-	if len(reqs) != 1 || reqs[0].Method != http.MethodPatch || reqs[0].Path != "/dataroom/"+d.ID {
-		t.Fatalf("requests = %+v", reqs)
-	}
-	var body map[string]any
-	_ = json.Unmarshal(reqs[0].Body, &body)
-	if len(body) != 2 || body["storage_capacity"] != float64(30<<30) || body["versioning_enabled"] != false {
-		t.Fatalf("body = %v", body)
-	}
-
-	// Only the settings given are sent; none, nothing is.
-	srv.ResetLog()
-	if err := c.UpdateSpace(ctx, d.ID, nil, ptr(true)); err != nil {
+	if err := c.UpdateSpace(ctx, "dr-1", nil, &versioning); err != nil {
 		t.Fatal(err)
 	}
-	body = nil
-	_ = json.Unmarshal(srv.APIRequests()[0].Body, &body)
-	if len(body) != 1 || body["versioning_enabled"] != true {
-		t.Fatalf("body = %v", body)
+	// Nothing to change: the CLI is not run at all.
+	if err := c.UpdateSpace(ctx, "dr-1", nil, nil); err != nil {
+		t.Fatal(err)
 	}
-	srv.ResetLog()
-	if err := c.UpdateSpace(ctx, d.ID, nil, nil); err != nil || len(srv.Requests()) != 0 {
-		t.Fatalf("update with nothing = %v, %d requests", err, len(srv.Requests()))
+	want := []string{
+		"--json space set retyc://dr-1 --storage-capacity 1500MiB -y",
+		"--json space set retyc://dr-1 --versioning=true -y",
 	}
-
-	// A shrink, a missing space.
-	if err := c.UpdateSpace(ctx, d.ID, ptr(int64(1<<30)), nil); !IsNotEnlarged(err) {
-		t.Fatalf("shrink = %v", err)
-	}
-	if err := c.UpdateSpace(ctx, "dr-missing", ptr(int64(1<<30)), nil); !IsNotFound(err) {
-		t.Fatalf("missing = %v", err)
+	if got := calls(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("calls = %q, want %q", got, want)
 	}
 }
 
-func TestDeleteSpace(t *testing.T) {
-	srv, id, c := fixture(t)
-	d := srv.AddSpace(t, id.ClientID, api.Dataroom{Title: "pvc-1"})
-	res, err := c.DeleteSpace(context.Background(), d.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.SpaceID != d.ID || res.URI != "retyc://"+d.ID || res.DeletedCount != 1 {
-		t.Fatalf("result = %+v", res)
-	}
-	if _, _, _, ok := srv.Space(d.ID); ok {
-		t.Fatal("space not deleted")
-	}
-	if _, err := c.DeleteSpace(context.Background(), d.ID); !IsNotFound(err) {
-		t.Fatalf("second delete = %v, want not found", err)
+func TestUpdateSpace_CLIError(t *testing.T) {
+	c, _ := argsRecorder(t,
+		`{"error":"API error 404: {\"detail\":\"Dataroom not found\"}","kind":"not_found","status":404}`, 1)
+	versioning := false
+	err := c.UpdateSpace(context.Background(), "dr-404", nil, &versioning)
+	var cliErr *Error
+	if !errors.As(err, &cliErr) || !IsNotFound(err) {
+		t.Fatalf("UpdateSpace: want a not-found *Error, got %v", err)
 	}
 }
 
-func TestListSpaces(t *testing.T) {
-	srv, id, c := fixture(t)
-	other := srv.NewIdentity(t, "m2")
-	srv.AddSpace(t, id.ClientID, api.Dataroom{ID: "dr-a", Title: "a", StorageCapacity: ptr(int64(20 << 30))})
-	srv.AddSpace(t, id.ClientID, api.Dataroom{ID: "dr-b", Title: "b", VersioningEnabled: ptr(false)})
-	srv.AddSpace(t, other.ClientID, api.Dataroom{ID: "dr-c", Title: "c"})
-
-	list, err := c.ListSpaces(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(list.Items) != 2 || list.Items[0].ID != "dr-a" || *list.Items[0].StorageCapacity != 20<<30 ||
-		list.Items[0].VersioningEnabled != nil || list.Items[1].Title != "b" || *list.Items[1].VersioningEnabled ||
-		list.Items[1].StorageCapacity != nil || list.Items[0].CreatedAt.IsZero() {
-		t.Fatalf("list = %+v", list.Items)
-	}
-	if r := srv.APIRequests(); len(r) != 1 || r[0].Route != retyctest.RouteListSpaces ||
-		!strings.Contains(r[0].Query, "page=1") {
-		t.Fatalf("requests = %+v", r)
+func TestFormatSize(t *testing.T) {
+	for bytes, want := range map[int64]string{
+		1 << 40:       "1TiB",
+		10 << 30:      "10GiB",
+		1536 << 20:    "1536MiB",
+		4096:          "4KiB",
+		512:           "512B",
+		1 << 50:       "1024TiB",
+		1_000_000_000: "1000000000B",
+		0:             "0B",
+	} {
+		if got := FormatSize(bytes); got != want {
+			t.Errorf("FormatSize(%d) = %q, want %q", bytes, got, want)
+		}
 	}
 }
 
-func TestQuota(t *testing.T) {
-	srv, id, c := fixture(t)
-	srv.SetQuota(id.ClientID, api.UserQuota{
-		CountDataroom: 3, MaxCountDataroom: ptr(3), UsedStorage: 5, MaxStorage: 10, IsUploadReadOnly: true,
+// A line after the JSON object does not lose its kind; a 410 reads as not found.
+func TestParseStderrErrorTrailingOutput(t *testing.T) {
+	got := parseStderrError([]byte(`{"error":"gone","kind":"gone","status":410}` + "\nbye\n"))
+	if got.Kind != KindGone || got.Status != 410 {
+		t.Fatalf("got %+v", got)
+	}
+	if !IsNotFound(&Error{Message: got.Error, Kind: got.Kind}) {
+		t.Fatal("a 410 is not read as not found")
+	}
+}
+
+// Text warnings before the object, which is the last line of stderr.
+func TestParseStderrErrorLastLine(t *testing.T) {
+	stderr := "warning: RETYC_TOKEN is expired or revoked, falling back to stored disk token\n" +
+		`{"error":"not authenticated","kind":"auth_required"}` + "\n"
+	if got := parseStderrError([]byte(stderr)); got.Kind != KindAuthRequired {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// The exit code is kept on the error: 77 is a refused machine, 78 a configuration error.
+func TestExitCodes(t *testing.T) {
+	for _, tc := range []struct {
+		code            int
+		stderr          string
+		refused, config bool
+	}{
+		{77, `{"error":"machine token request: refused","kind":"auth_required"}`, true, false},
+		{78, `{"error":"client.key has mode 0644","kind":"config"}`, false, true},
+		{78, "not even JSON", false, true},
+		{1, `{"error":"dial tcp: refused","kind":"error"}`, false, false},
+	} {
+		c, _ := argsRecorder(t, tc.stderr, tc.code)
+		versioning := true
+		err := c.UpdateSpace(context.Background(), "dr-1", nil, &versioning)
+		var cliErr *Error
+		if !errors.As(err, &cliErr) || cliErr.ExitCode != tc.code || IsMachineRefused(err) != tc.refused ||
+			IsConfig(err) != tc.config {
+			t.Errorf("exit %d: %#v, refused = %v, config = %v", tc.code, err, IsMachineRefused(err), IsConfig(err))
+		}
+	}
+}
+
+func TestEnviron(t *testing.T) {
+	c := New("retyc", []string{
+		"PATH=/bin", "RETYC_TOKEN=t", "RETYC_KEY_PASSPHRASE=p", "RETYC_MACHINE_DIR=/elsewhere",
+		"RETYC_CLIENT_KEY_FILE=/k", "RETYC_ENV_FILE=/env", "RETYC_API_BASE_URL=https://api.example",
 	})
-	q, err := c.Quota(context.Background())
+	c.TempDir = t.TempDir()
+	env, cleanup, err := c.environ()
+	cleanup()
+	if err != nil || strings.Join(env, " ") != "PATH=/bin RETYC_API_BASE_URL=https://api.example" {
+		t.Fatalf("without identity: %v, %v", env, err)
+	}
+	c = c.WithIdentity(&identity.Credentials{Files: map[string][]byte{
+		identity.ClientKeyFile: []byte("k"), identity.AgeKeyFile: []byte("a"), identity.MachineFile: []byte("{}"),
+	}})
+	env, cleanup, err = c.environ()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q.CountDataroom != 3 || *q.MaxCountDataroom != 3 || q.UsedStorage != 5 || q.MaxStorage != 10 ||
-		!q.IsUploadReadOnly || q.MaxCountShare != nil {
-		t.Fatalf("quota = %+v", q)
+	dir := strings.TrimPrefix(env[len(env)-1], identity.MachineDirKey+"=")
+	if len(env) != 3 || dir == env[len(env)-1] {
+		t.Fatalf("with identity: %v", env)
 	}
-	if q.HasSpaceQuota() {
-		t.Error("HasSpaceQuota at the maximum")
+	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("identity directory: %v, %v", st, err)
 	}
-	if !(&UserQuota{CountDataroom: 100}).HasSpaceQuota() || !(&UserQuota{MaxCountDataroom: ptr(1)}).HasSpaceQuota() {
-		t.Error("HasSpaceQuota refuses an unlimited or not full quota")
+	if data, err := os.ReadFile(dir + "/client.key"); err != nil || string(data) != "k" { //nolint:gosec // G304: test
+		t.Fatalf("client.key: %q, %v", data, err)
+	}
+	cleanup()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("the identity directory must be removed: %v", err)
 	}
 }
 
 func TestAddMember(t *testing.T) {
-	srv, id, c := fixture(t)
-	ctx := context.Background()
-	res, err := c.CreateSpace(ctx, "pvc-1", nil, nil)
-	if err != nil {
+	c, calls := argsRecorder(t, `{"dataroom_id":"dr-1","email":"a@b.fr","role":"admin"}`, 0)
+	if err := c.AddMember(context.Background(), "dr-1", "a@b.fr", RoleAdmin); err != nil {
 		t.Fatal(err)
 	}
-	srv.ResetLog()
-	if err := c.AddMember(ctx, res.ID, "alice@acme.fr", RoleAdmin); err != nil {
-		t.Fatal(err)
+	if got := calls(); len(got) != 1 || got[0] != "--json space user add --role admin -- dr-1 a@b.fr" {
+		t.Fatalf("calls = %q", got)
 	}
-	_, members, rekeys, _ := srv.Space(res.ID)
-	if len(members) != 1 || members[0].Email != "alice@acme.fr" || members[0].Role != RoleAdmin || len(rekeys) != 1 {
-		t.Fatalf("members = %+v, rekeys = %d", members, len(rekeys))
+}
+
+func TestParseEnrollEvent(t *testing.T) {
+	ev, err := ParseEnrollEvent([]byte(`{"event":"pending","enrollment_id":"e-1","fingerprint":"K7QF-2MXA-PD9R-H3TB",` +
+		`"approval_uri":"https://app/x","expires_at":"2026-10-17T18:30:00Z"}` + "\n"))
+	want := EnrollEvent{Event: EnrollPending, EnrollmentID: "e-1", Fingerprint: "K7QF-2MXA-PD9R-H3TB",
+		ApprovalURI: "https://app/x", ExpiresAt: time.Date(2026, 10, 17, 18, 30, 0, 0, time.UTC)}
+	if err != nil || ev != want {
+		t.Fatalf("pending: %+v, %v", ev, err)
 	}
-	// The rekey opens with the member's key and the machine's.
-	if _, err := crypto.DecryptToString(rekeys[0], members[0].Key); err != nil {
-		t.Errorf("the rekey does not open with the member's key: %v", err)
+	ev, err = ParseEnrollEvent([]byte(`{"event":"approved","machine_id":"m","organization_id":"o","client_id":"c"}`))
+	if err != nil || ev != (EnrollEvent{Event: EnrollApproved, MachineID: "m", OrganizationID: "o", ClientID: "c"}) {
+		t.Fatalf("approved: %+v, %v", ev, err)
 	}
-	if _, err := crypto.DecryptToString(rekeys[0], id.Age); err != nil {
-		t.Errorf("the rekey does not open with the machine's key: %v", err)
+	// A resumed request has no approval URI nor, possibly, expiry.
+	if ev, err := ParseEnrollEvent([]byte(`{"event":"pending","enrollment_id":"e-1"}`)); err != nil ||
+		!ev.ExpiresAt.IsZero() {
+		t.Fatalf("resumed: %+v, %v", ev, err)
 	}
-	var body map[string]any
-	for _, r := range srv.APIRequests() {
-		if r.Route == retyctest.RouteAddMember {
-			_ = json.Unmarshal(r.Body, &body)
+	for _, line := range []string{``, `{}`, `not json`, `{"event":"pending","expires_at":"tomorrow"}`} {
+		if _, err := ParseEnrollEvent([]byte(line)); err == nil {
+			t.Errorf("%q must be refused", line)
 		}
-	}
-	if body["user_email"] != "alice@acme.fr" || body["role"] != RoleAdmin {
-		t.Fatalf("add body = %v", body)
-	}
-
-	// The API's refusal of the member.
-	srv.Fail(retyctest.RouteAddMember, retyctest.Response{Status: 404, Detail: "unknown user"})
-	if err := c.AddMember(ctx, res.ID, "bob@acme.fr", RoleViewer); !IsNotFound(err) {
-		t.Fatalf("error = %v, want not found", err)
-	}
-	if err := c.AddMember(ctx, "dr-missing", "bob@acme.fr", RoleViewer); !IsNotFound(err) {
-		t.Fatalf("missing space = %v, want not found", err)
-	}
-}
-
-func TestAuthStatusCheck(t *testing.T) {
-	ctx := context.Background()
-
-	srv, id, c := fixture(t)
-	if err := c.AuthStatusCheck(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if srv.TokenCalls(id.ClientID) != 1 {
-		t.Fatalf("token calls = %d", srv.TokenCalls(id.ClientID))
-	}
-
-	// The AGE key is not the account's active key: a configuration refusal.
-	other, err := crypto.GenerateKeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv.SetActiveKey(id.ClientID, other.Recipient().String())
-	if err := c.AuthStatusCheck(ctx); !IsConfig(err) || IsMachineRefused(err) {
-		t.Fatalf("key mismatch = %v, want config", err)
-	}
-
-	// The identity provider refuses the machine.
-	srv, id, c = fixture(t)
-	srv.Disable(id.ClientID, true)
-	err = c.AuthStatusCheck(ctx)
-	if !IsMachineRefused(err) || !errors.Is(err, ErrMachineRefused) {
-		t.Fatalf("disabled = %v, want refused", err)
-	}
-	// The identity provider's refusal is final: it is asked once, and the API never.
-	if reqs := srv.Requests(); len(reqs) != 1 || reqs[0].Route != retyctest.RouteToken {
-		t.Fatalf("requests = %+v, want one token request", reqs)
-	}
-
-	// A token is issued but the API refuses the account.
-	srv, id, c = fixture(t)
-	srv.Refuse(id.ClientID, true)
-	if err := c.AuthStatusCheck(ctx); !IsMachineRefused(err) {
-		t.Fatalf("refused by the API = %v, want refused", err)
-	}
-	// Once with a new token, no more.
-	if got := routes(srv); len(got) != 2 || srv.TokenCalls(id.ClientID) != 2 {
-		t.Fatalf("routes = %q, token calls = %d", got, srv.TokenCalls(id.ClientID))
-	}
-	if len(c.sessions.byKey) != 0 {
-		t.Fatal("the session of a refused machine is kept")
-	}
-}
-
-// A cached token the API no longer accepts is replaced once, as for every other call: the
-// account is not taken for refused.
-func TestAuthStatusCheckStaleToken(t *testing.T) {
-	srv, id, c := fixture(t)
-	ctx := context.Background()
-	if _, err := c.Quota(ctx); err != nil {
-		t.Fatal(err)
-	}
-	srv.RevokeTokens()
-	if err := c.AuthStatusCheck(ctx); err != nil {
-		t.Fatalf("AuthStatusCheck with a stale token = %v", err)
-	}
-	if n := srv.TokenCalls(id.ClientID); n != 2 {
-		t.Fatalf("token calls = %d, want 2", n)
-	}
-}
-
-// One token serves every call of an identity.
-func TestTokenReused(t *testing.T) {
-	srv, id, c := fixture(t)
-	ctx := context.Background()
-	for range 5 {
-		if _, err := c.Quota(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := c.ListSpaces(ctx); err != nil {
-		t.Fatal(err)
-	}
-	// Another copy of the client, with equal credentials, shares the session.
-	copied := &identity.Credentials{Files: map[string][]byte{}}
-	for k, v := range id.Creds.Files {
-		copied.Files[k] = append([]byte(nil), v...)
-	}
-	if _, err := newClientShared(c).WithIdentity(copied).Quota(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if n := srv.TokenCalls(id.ClientID); n != 1 {
-		t.Fatalf("token calls = %d, want 1", n)
-	}
-	for _, r := range srv.APIRequests() {
-		if r.ClientID != id.ClientID {
-			t.Fatalf("request %s %s as %q", r.Method, r.Path, r.ClientID)
-		}
-	}
-}
-
-// newClientShared is c without identity, sharing its sessions.
-func newClientShared(c *Client) *Client { return c.WithIdentity(nil) }
-
-// A 401 of the API is replayed once with a new token.
-func TestReplayOn401(t *testing.T) {
-	srv, id, c := fixture(t)
-	ctx := context.Background()
-	if _, err := c.Quota(ctx); err != nil {
-		t.Fatal(err)
-	}
-	srv.RevokeTokens()
-	srv.ResetLog()
-	if _, err := c.Quota(ctx); err != nil {
-		t.Fatalf("Quota after the token was revoked = %v", err)
-	}
-	if n := srv.TokenCalls(id.ClientID); n != 2 {
-		t.Fatalf("token calls = %d, want 2", n)
-	}
-	if got := routes(srv); len(got) != 2 {
-		t.Fatalf("routes = %q, want the refused request and its replay", got)
-	}
-}
-
-// A 401 that holds after the replay is the machine refused: no second replay, and the session is
-// dropped, so that the next call starts from a new token.
-func TestRefusedAfterReplay(t *testing.T) {
-	srv, id, c := fixture(t)
-	ctx := context.Background()
-	if _, err := c.Quota(ctx); err != nil {
-		t.Fatal(err)
-	}
-	srv.Refuse(id.ClientID, true)
-	srv.ResetLog()
-	_, err := c.Quota(ctx)
-	if !IsMachineRefused(err) {
-		t.Fatalf("error = %v, want the machine refused", err)
-	}
-	if e, _ := errors.AsType[*Error](err); e.Kind != KindAuthRequired || e.Status != http.StatusUnauthorized {
-		t.Fatalf("error = %+v", e)
-	}
-	if got := routes(srv); len(got) != 2 {
-		t.Fatalf("routes = %q, want two tries", got)
-	}
-	if n := srv.TokenCalls(id.ClientID); n != 2 {
-		t.Fatalf("token calls = %d, want 2", n)
-	}
-	if len(c.sessions.byKey) != 0 {
-		t.Fatal("the session of a refused machine is kept")
-	}
-
-	// Enabled again: the next call builds a new session.
-	srv.Refuse(id.ClientID, false)
-	if _, err := c.Quota(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if n := srv.TokenCalls(id.ClientID); n != 3 {
-		t.Fatalf("token calls = %d, want 3", n)
-	}
-}
-
-// A configuration refusal drops the session too; another error keeps it.
-func TestSessionEviction(t *testing.T) {
-	srv, id, c := fixture(t)
-	ctx := context.Background()
-	srv.Fail(retyctest.RouteQuota, retyctest.Response{Status: 500})
-	if _, err := c.Quota(ctx); err == nil {
-		t.Fatal("no error")
-	}
-	if len(c.sessions.byKey) != 1 {
-		t.Fatal("an API error dropped the session")
-	}
-	srv.SetActiveKey(id.ClientID, "")
-	if _, err := c.CreateSpace(ctx, "x", nil, nil); !IsConfig(err) {
-		t.Fatalf("error = %v, want config", err)
-	}
-	if len(c.sessions.byKey) != 0 {
-		t.Fatal("a configuration refusal kept the session")
-	}
-}
-
-// The sessions are bounded, the least recently used dropped first.
-func TestSessionsBounded(t *testing.T) {
-	srv := retyctest.New(t)
-	c := newClient(t, srv, func(o *Options) { o.MaxIdentities = 2 })
-	ctx := context.Background()
-	ids := []*retyctest.Identity{srv.NewIdentity(t, "a"), srv.NewIdentity(t, "b"), srv.NewIdentity(t, "c")}
-	for _, id := range ids {
-		if _, err := c.WithIdentity(id.Creds).Quota(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(c.sessions.byKey) != 2 {
-		t.Fatalf("sessions = %d, want 2", len(c.sessions.byKey))
-	}
-	// a was dropped: a new token.
-	if _, err := c.WithIdentity(ids[0].Creds).Quota(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if n := srv.TokenCalls("a"); n != 2 {
-		t.Fatalf("token calls of a = %d, want 2", n)
-	}
-	if n := srv.TokenCalls("c"); n != 1 {
-		t.Fatalf("token calls of c = %d, want 1", n)
-	}
-}
-
-// Two identities used at once never mix: each request carries its own identity's token.
-func TestIdentitiesIsolated(t *testing.T) {
-	srv := retyctest.New(t)
-	base := newClient(t, srv)
-	ids := []*retyctest.Identity{srv.NewIdentity(t, "a"), srv.NewIdentity(t, "b")}
-	for i, id := range ids {
-		srv.SetQuota(id.ClientID, api.UserQuota{CountDataroom: i + 1})
-		srv.AddSpace(t, id.ClientID, api.Dataroom{ID: "dr-" + id.ClientID, Title: id.ClientID})
-	}
-	var wg sync.WaitGroup
-	errs := make(chan error, 100)
-	for i, id := range ids {
-		c := base.WithIdentity(id.Creds)
-		for range 10 {
-			wg.Go(func() {
-				q, err := c.Quota(context.Background())
-				if err != nil {
-					errs <- err
-
-					return
-				}
-				if q.CountDataroom != i+1 {
-					errs <- fmt.Errorf("%s got the quota of another identity: %+v", id.ClientID, q)
-				}
-				list, err := c.ListSpaces(context.Background())
-				if err != nil {
-					errs <- err
-
-					return
-				}
-				if len(list.Items) != 1 || list.Items[0].Title != id.ClientID {
-					errs <- fmt.Errorf("%s got the spaces of another identity: %+v", id.ClientID, list.Items)
-				}
-			})
-		}
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Error(err)
-	}
-	for _, id := range ids {
-		if n := srv.TokenCalls(id.ClientID); n != 1 {
-			t.Errorf("token calls of %s = %d, want 1", id.ClientID, n)
-		}
-	}
-	for _, r := range srv.APIRequests() {
-		if r.ClientID != "a" && r.ClientID != "b" {
-			t.Errorf("request %s %s without a known token", r.Method, r.Path)
-		}
-	}
-}
-
-// Options.Timeout bounds a call.
-func TestTimeout(t *testing.T) {
-	srv := retyctest.New(t)
-	id := srv.NewIdentity(t, "m1")
-	c := newClient(t, srv, func(o *Options) { o.Timeout = 200 * time.Millisecond }).WithIdentity(id.Creds)
-	srv.Delay(retyctest.RouteQuota, 10*time.Second)
-	start := time.Now()
-	_, err := c.Quota(context.Background())
-	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("error = %v, want the deadline", err)
-	}
-	if e, _ := errors.AsType[*Error](err); e.Kind != KindError {
-		t.Fatalf("kind = %q", e.Kind)
-	}
-	if d := time.Since(start); d > 3*time.Second {
-		t.Fatalf("Quota took %s", d)
-	}
-	// The caller's context still applies.
-	srv.Clear(retyctest.RouteQuota)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := c.Quota(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled = %v", err)
-	}
-}
-
-// Every request, to the API and to the identity provider, carries the User-Agent, the library's
-// first: the API checks its minimum version on it.
-func TestUserAgent(t *testing.T) {
-	ua := UserAgent("1.2.3")
-	if !strings.HasPrefix(ua, "retyc-cli/") || !strings.HasSuffix(ua, " retycfs-k8s-csi/1.2.3") {
-		t.Fatalf("UserAgent = %q", ua)
-	}
-	// The version set at build time, written as retyc-cli's releases write it; "unknown", the
-	// Dockerfile's default, is not sent as a version when the build information tells one.
-	saved := CoreVersion
-	t.Cleanup(func() { CoreVersion = saved })
-	CoreVersion = "v1.7.1"
-	if ua := UserAgent("x"); !strings.HasPrefix(ua, "retyc-cli/1.7.1 (") {
-		t.Errorf("with CoreVersion v1.7.1: UserAgent = %q", ua)
-	}
-	CoreVersion = "unknown"
-	if ua, want := UserAgent("x"), "retyc-cli/"+strings.TrimPrefix(coreVersion(), "v")+" ("; !strings.HasPrefix(ua, want) {
-		t.Errorf("with CoreVersion unknown: UserAgent = %q, want prefix %q", ua, want)
-	}
-	CoreVersion = saved
-	srv, _, c := fixture(t)
-	if _, err := c.Quota(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	reqs := srv.Requests()
-	if len(reqs) != 2 || reqs[0].Route != retyctest.RouteToken {
-		t.Fatalf("requests = %+v", reqs)
-	}
-	for _, r := range reqs {
-		if r.UserAgent != UserAgent("test") {
-			t.Errorf("%s: User-Agent = %q", r.Route, r.UserAgent)
-		}
-	}
-}
-
-func TestNoIdentity(t *testing.T) {
-	srv := retyctest.New(t)
-	_, err := newClient(t, srv).Quota(context.Background())
-	if !IsConfig(err) {
-		t.Fatalf("error = %v, want config", err)
-	}
-	if len(srv.Requests()) != 0 {
-		t.Fatal("a request was sent")
-	}
-}
-
-func TestBadIdentity(t *testing.T) {
-	srv := retyctest.New(t)
-	id := srv.NewIdentity(t, "m1")
-	c := newClient(t, srv)
-	for name, edit := range map[string]func(f map[string][]byte){
-		"no machine.json": func(f map[string][]byte) { delete(f, identity.MachineFile) },
-		"no client_id": func(f map[string][]byte) {
-			f[identity.MachineFile] = []byte(`{"version":1,"token_endpoint":"x"}`)
-		},
-		"machine.json version 2": func(f map[string][]byte) {
-			f[identity.MachineFile] = bytes.Replace(f[identity.MachineFile], []byte(`"version":1`), []byte(`"version":2`), 1)
-		},
-		"classic age key":     func(f map[string][]byte) { f[identity.AgeKeyFile] = []byte("AGE-SECRET-KEY-1ABC\n") },
-		"garbage signing key": func(f map[string][]byte) { f[identity.ClientKeyFile] = []byte("nope") },
-	} {
-		t.Run(name, func(t *testing.T) {
-			files := map[string][]byte{}
-			for k, v := range id.Creds.Files {
-				files[k] = v
-			}
-			edit(files)
-			_, err := c.WithIdentity(&identity.Credentials{Files: files}).Quota(context.Background())
-			if !IsConfig(err) {
-				t.Fatalf("error = %v, want config", err)
-			}
-		})
-	}
-	if len(srv.Requests()) != 0 {
-		t.Fatal("a request was sent")
-	}
-}
-
-// A panic of the library is an error of kind error, not a crash.
-func TestCallRecoversPanic(t *testing.T) {
-	_, _, c := fixture(t)
-	err := c.call(context.Background(), "op", func(context.Context, *session) error { panic("boom") })
-	e, ok := errors.AsType[*Error](err)
-	if !ok || e.Kind != KindError || e.Op != "op" || !strings.Contains(e.Message, "boom") {
-		t.Fatalf("error = %#v", err)
-	}
-}
-
-func TestEnrollParams(t *testing.T) {
-	dir := t.TempDir()
-	long := strings.Repeat("é", 64)
-	ok := strings.Repeat("é", 63)
-	p, err := enrollParams(EnrollParams{
-		OrganizationID: "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE", Dir: dir, Name: ok, ClusterUID: ok,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p.OrganizationID != "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" || p.Dir != dir || p.DisplayName != ok ||
-		p.ClusterUID == nil || *p.ClusterUID != ok {
-		t.Fatalf("params = %+v", p)
-	}
-	// No name: the host name; no cluster UID: none sent.
-	p, err = enrollParams(EnrollParams{OrganizationID: retyctest.OrganizationID, Dir: dir})
-	if err != nil || p.DisplayName == "" || p.ClusterUID != nil {
-		t.Fatalf("params = %+v, %v", p, err)
-	}
-	for name, bad := range map[string]EnrollParams{
-		"not a UUID":       {OrganizationID: "acme", Dir: dir, Name: "n"},
-		"UUID with braces": {OrganizationID: "{" + retyctest.OrganizationID + "}", Dir: dir, Name: "n"},
-		"no dir":           {OrganizationID: retyctest.OrganizationID, Name: "n"},
-		"long name":        {OrganizationID: retyctest.OrganizationID, Dir: dir, Name: long},
-		"NUL in name":      {OrganizationID: retyctest.OrganizationID, Dir: dir, Name: "a\x00b"},
-		"long cluster UID": {OrganizationID: retyctest.OrganizationID, Dir: dir, Name: "n", ClusterUID: long},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := enrollParams(bad); !errors.Is(err, config.ErrMachineConfig) {
-				t.Fatalf("enrollParams = %v, want a configuration error", err)
-			}
-			// Through Enroll: a configuration error, before any request.
-			srv := retyctest.New(t)
-			err := newClient(t, srv).Enroll(context.Background(), bad, func(EnrollEvent) { t.Error("event emitted") })
-			if !IsConfig(err) {
-				t.Fatalf("Enroll = %v, want config", err)
-			}
-			if len(srv.Requests()) != 0 {
-				t.Fatal("a request was sent")
-			}
-		})
 	}
 }
 
 func TestEnroll(t *testing.T) {
-	srv := retyctest.New(t)
-	c := newClient(t, srv)
-	dir := filepath.Join(t.TempDir(), "machine")
-	var events []EnrollEvent
-	err := c.Enroll(context.Background(), EnrollParams{
-		OrganizationID: strings.ToUpper(retyctest.OrganizationID), Dir: dir, Name: "node-1", ClusterUID: "uid-1",
-	}, func(ev EnrollEvent) { events = append(events, ev) })
-	if err != nil {
-		t.Fatal(err)
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
 	}
-	if len(events) != 2 || events[0].Event != EnrollPending || events[1].Event != EnrollApproved {
-		t.Fatalf("events = %+v", events)
-	}
-	pending, approved := events[0], events[1]
-	if pending.EnrollmentID != "enr-1" || pending.Fingerprint == "" || pending.ApprovalURI == "" ||
-		pending.ExpiresAt.IsZero() {
-		t.Fatalf("pending = %+v", pending)
-	}
-	if approved.ClientID != "enrolled-enr-1" || approved.MachineID == "" ||
-		approved.OrganizationID != retyctest.OrganizationID {
-		t.Fatalf("approved = %+v", approved)
-	}
-	req := srv.Enrollments()["enr-1"]
-	if req.OrganizationID != retyctest.OrganizationID || req.DisplayName != "node-1" || req.ClusterUID == nil ||
-		*req.ClusterUID != "uid-1" {
-		t.Fatalf("enrollment request = %+v", req)
-	}
-	for _, r := range srv.Requests() {
-		if r.ClientID != "" {
-			t.Errorf("enrollment request %s %s authenticated", r.Method, r.Path)
-		}
-	}
-
-	// The directory is a working identity.
-	creds, err := identity.FromDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := c.WithIdentity(creds).AuthStatusCheck(context.Background()); err != nil {
-		t.Fatalf("AuthStatusCheck of the enrolled identity = %v", err)
-	}
-}
-
-func TestEnrollOutcomes(t *testing.T) {
-	for state, want := range map[string]error{
-		api.EnrollmentDenied:  ErrEnrollmentDenied,
-		api.EnrollmentExpired: ErrEnrollmentExpired,
-	} {
-		t.Run(state, func(t *testing.T) {
-			srv := retyctest.New(t)
-			srv.SetEnrollmentState(state)
-			var events []string
-			err := newClient(t, srv).Enroll(context.Background(), EnrollParams{
-				OrganizationID: retyctest.OrganizationID, Dir: t.TempDir(), Name: "n",
-			}, func(ev EnrollEvent) { events = append(events, ev.Event) })
-			if !errors.Is(err, want) || IsConfig(err) {
-				t.Fatalf("Enroll = %v, want %v", err, want)
-			}
-			if strings.Join(events, ",") != EnrollPending+","+state {
-				t.Fatalf("events = %q", events)
-			}
-		})
-	}
-
-	// A refusal of the API is classified.
-	srv := retyctest.New(t)
-	srv.Fail(retyctest.RouteEnrollCreate, retyctest.Response{Status: 403, Detail: "no machine accounts on this plan"})
-	err := newClient(t, srv).Enroll(context.Background(), EnrollParams{
-		OrganizationID: retyctest.OrganizationID, Dir: t.TempDir(), Name: "n",
-	}, func(EnrollEvent) {})
-	if e, ok := errors.AsType[*Error](err); !ok || e.Status != 403 || e.Op != "machine enroll" {
-		t.Fatalf("Enroll = %#v", err)
-	}
-}
-
-// An enrolled directory is not enrolled again.
-func TestEnrollAlreadyEnrolled(t *testing.T) {
-	srv := retyctest.New(t)
-	c := newClient(t, srv)
 	dir := t.TempDir()
-	p := EnrollParams{OrganizationID: retyctest.OrganizationID, Dir: dir, Name: "n"}
-	if err := c.Enroll(context.Background(), p, func(EnrollEvent) {}); err != nil {
+	script := `#!/bin/sh
+echo "$*" > ` + dir + `/args
+echo '{"event":"pending","enrollment_id":"e-1","fingerprint":"FP"}'
+echo 'noise'
+case "$ENROLL_OUTCOME" in
+  approved) echo '{"event":"approved","machine_id":"m-1","organization_id":"o","client_id":"c"}' ;;
+  expired) echo '{"event":"expired","enrollment_id":"e-1"}'
+    echo '{"error":"expired","kind":"enrollment_expired"}' >&2; exit 1 ;;
+  denied) echo '{"event":"denied","enrollment_id":"e-1"}'
+    echo '{"error":"denied","kind":"enrollment_denied"}' >&2; exit 78 ;;
+esac
+`
+	//nolint:gosec // G306: the fixture is a script and must be executable
+	if err := os.WriteFile(dir+"/retyc", []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	srv.ResetLog()
-	var events []string
-	if err := c.Enroll(context.Background(), p, func(ev EnrollEvent) { events = append(events, ev.Event) }); err != nil {
-		t.Fatal(err)
-	}
-	if len(events) != 1 || events[0] != EnrollApproved || len(srv.Requests()) != 0 {
-		t.Fatalf("events = %q, requests = %d", events, len(srv.Requests()))
-	}
-	if _, err := os.Stat(filepath.Join(dir, identity.MachineFile)); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// An ID that is not one segment of a URL path never reaches the API: it would name another of its
-// resources ("X/user/U" is a member of X).
-func TestInvalidSpaceID(t *testing.T) {
-	srv, _, c := fixture(t)
-	ctx := context.Background()
-	for _, id := range []string{"", "dr-1/user/u-1", "dr-1?x=1", "dr-1#a", "dr-%2F", "dr 1"} {
-		if _, err := c.DeleteSpace(ctx, id); !IsNotFound(err) {
-			t.Errorf("DeleteSpace(%q) = %v, want not found", id, err)
+	p := EnrollParams{OrganizationID: "org-1", Dir: "/id", Name: "cluster-a", ClusterUID: "uid-1"}
+	for outcome, want := range map[string]error{
+		"approved": nil, "expired": ErrEnrollmentExpired, "denied": ErrEnrollmentDenied,
+	} {
+		c := New(dir+"/retyc", []string{"ENROLL_OUTCOME=" + outcome, "RETYC_TOKEN=never"})
+		c.Timeout = time.Nanosecond // not applied to Enroll
+		var events []string
+		err := c.Enroll(context.Background(), p, func(ev EnrollEvent) { events = append(events, ev.Event) })
+		if want == nil && err != nil || want != nil && !errors.Is(err, want) {
+			t.Errorf("%s: err = %v, want %v", outcome, err, want)
 		}
-		if err := c.UpdateSpace(ctx, id, ptr(int64(21<<30)), nil); !IsNotFound(err) {
-			t.Errorf("UpdateSpace(%q) = %v, want not found", id, err)
+		if outcome == "denied" && IsConfig(err) {
+			t.Errorf("a denied enrollment is not a configuration error")
 		}
-		if err := c.AddMember(ctx, id, "a@example.com", RoleViewer); !IsNotFound(err) {
-			t.Errorf("AddMember(%q) = %v, want not found", id, err)
+		if strings.Join(events, ",") != "pending,"+outcome {
+			t.Errorf("%s: events = %v", outcome, events)
 		}
 	}
-	if n := len(srv.Requests()); n != 0 {
-		t.Fatalf("%d requests sent", n)
+	args, err := os.ReadFile(dir + "/args") //nolint:gosec // G304: test fixture path
+	if err != nil || strings.TrimSpace(string(args)) !=
+		"--json machine enroll --org org-1 --output-dir /id --name cluster-a --cluster-uid uid-1" {
+		t.Fatalf("args = %q, %v", args, err)
 	}
 }

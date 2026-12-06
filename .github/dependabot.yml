@@ -1,7 +1,5 @@
 version: 2
 updates:
-  # Bumping github.com/retyc/retyc-cli/core also means bumping mount.image in the chart (values.yaml)
-  # to the same release: .github/scripts/check-cli-version.sh fails the CI otherwise.
   - package-ecosystem: gomod
     directory: /
     schedule:
@@ -10,7 +8,6 @@ updates:
     directory: /
     schedule:
       interval: weekly
-  # The Dockerfile's base images (golang, debian) are still proposed.
   - package-ecosystem: docker
     directory: /
     schedule:
