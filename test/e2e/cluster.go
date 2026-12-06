@@ -142,75 +142,15 @@ func (c *Cluster) StagingDir(volumeHandle string) string {
 	return c.KubeletDir + "/plugins/kubernetes.io/csi/csi.retycfs.com/" + hex.EncodeToString(sum[:])
 }
 
-// RetycSpaceIDs lists the storage spaces the cluster-wide identity sees in Retyc. The controller
-// holds no retyc binary any more (it links the library): an ephemeral pod runs the image of the
-// mount pods (the chart's mount.image, read from the mount-config ConfigMap) on the identity's
-// Secret, the one the controller mounts. Root, so that the Secret's files (0400) are readable.
+// RetycSpaceIDs lists the storage spaces the cluster-wide identity sees in Retyc, with the retyc
+// CLI of the controller and its identity: copied first into a private directory, because the CLI
+// refuses keys readable by the group (the Secret's volume is, through fsGroup).
 func (c *Cluster) RetycSpaceIDs(ctx context.Context) (map[string]bool, error) {
-	secret, err := c.Kubectl(ctx, nil, "get", "deploy/retycfs-csi-controller", "-n", c.DriverNS, "-o",
-		`jsonpath={.spec.template.spec.volumes[?(@.name=="identity")].secret.secretName}`)
-	if err != nil {
-		return nil, err
-	}
-	cfg, err := c.Kubectl(ctx, nil, "get", "configmap/retycfs-csi-mount-config", "-n", c.DriverNS, "-o",
-		`jsonpath={.data.mount\.json}`)
-	if err != nil {
-		return nil, err
-	}
-	var mount struct {
-		Image            string `json:"image"`
-		ImagePullSecrets []any  `json:"imagePullSecrets"`
-	}
-	if err := json.Unmarshal([]byte(cfg), &mount); err != nil || mount.Image == "" {
-		return nil, fmt.Errorf("no image in the mount-config ConfigMap (%v)", err)
-	}
-
-	const name = "e2e-retyc-space-ls"
-	pod, err := json.Marshal(map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Pod",
-		"metadata":   map[string]any{"name": name, "namespace": c.DriverNS},
-		"spec": map[string]any{
-			"restartPolicy":    "Never",
-			"imagePullSecrets": mount.ImagePullSecrets,
-			"securityContext":  map[string]any{"runAsUser": 0},
-			"containers": []any{map[string]any{
-				"name":  "retyc",
-				"image": mount.Image,
-				// The image's entrypoint is the retyc CLI.
-				"args": []string{"--json", "space", "ls"},
-				"env": []any{
-					map[string]any{"name": "RETYC_MACHINE_DIR", "value": "/identity"},
-					map[string]any{"name": "HOME", "value": "/tmp"},
-				},
-				"volumeMounts": []any{
-					map[string]any{"name": "identity", "mountPath": "/identity", "readOnly": true},
-					map[string]any{"name": "tmp", "mountPath": "/tmp"},
-				},
-			}},
-			"volumes": []any{
-				map[string]any{"name": "identity", "secret": map[string]any{"secretName": secret, "defaultMode": 0o400}},
-				map[string]any{"name": "tmp", "emptyDir": map[string]any{}},
-			},
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-	// A previous run killed here leaves its pod behind.
-	_, _ = c.Kubectl(ctx, nil, "delete", "pod/"+name, "-n", c.DriverNS, "--ignore-not-found", "--wait=true")
-	if _, err := c.Kubectl(ctx, bytes.NewReader(pod), "create", "-f", "-"); err != nil {
-		return nil, err
-	}
-	defer func() {
-		_, _ = c.Kubectl(context.WithoutCancel(ctx), nil, "delete", "pod/"+name, "-n", c.DriverNS, "--wait=false")
-	}()
-	_, waitErr := c.Kubectl(ctx, nil, "wait", "pod/"+name, "-n", c.DriverNS,
-		"--for=jsonpath={.status.phase}=Succeeded", "--timeout=120s")
-	out, err := c.Kubectl(ctx, nil, "logs", "pod/"+name, "-n", c.DriverNS)
-	if waitErr != nil {
-		return nil, fmt.Errorf("retyc space ls in %s: %w (logs: %q, %v)", name, waitErr, out, err)
-	}
+	const script = `d=$(mktemp -d /tmp/e2e-retyc.XXXXXX) && trap 'rm -rf "$d"' EXIT &&
+for f in client.key age.key machine.json; do cp /var/run/retycfs-csi/identity/$f "$d"/ && chmod 600 "$d/$f"; done &&
+RETYC_MACHINE_DIR="$d" HOME=/tmp /usr/local/bin/retyc --json space ls`
+	out, err := c.Kubectl(ctx, nil, "exec", "-n", c.DriverNS, "deploy/retycfs-csi-controller",
+		"-c", "retycfs-csi-controller", "--", "sh", "-c", script)
 	if err != nil {
 		return nil, err
 	}
@@ -219,12 +159,7 @@ func (c *Cluster) RetycSpaceIDs(ctx context.Context) (map[string]bool, error) {
 			ID string `json:"id"`
 		} `json:"items"`
 	}
-	// The logs hold stderr too: the CLI's warnings come before the JSON object.
-	start := strings.IndexByte(out, '{')
-	if start < 0 {
-		return nil, fmt.Errorf("decoding retyc space ls: no JSON in %q", out)
-	}
-	if err := json.NewDecoder(strings.NewReader(out[start:])).Decode(&list); err != nil {
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
 		return nil, fmt.Errorf("decoding retyc space ls: %w", err)
 	}
 	ids := map[string]bool{}

@@ -1,7 +1,7 @@
-# Controller: csi-provisioner, csi-resizer and the driver, which calls the Retyc API as the
-# identities (the Retyc library, keys in memory only). Non-root with a read-only root filesystem by
-# default (controller.podSecurityContext, controller.securityContext): the three containers share
-# the socket's emptyDir; no file of an identity is written.
+# Controller: csi-provisioner, csi-resizer and the driver, which runs the retyc CLI as the
+# identities. Non-root with a read-only root filesystem by default (controller.podSecurityContext,
+# controller.securityContext): the three containers share the socket's emptyDir, and the CLI only
+# writes in HOME and its 0700 temporary directories, both on the in-memory /tmp.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

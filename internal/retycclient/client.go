@@ -1,243 +1,478 @@
-// Package retycclient is the CSI driver's only way to talk to the Retyc API, through the Retyc
-// library github.com/retyc/retyc-cli/core: the code retyc-cli runs, imported rather than
-// executed. Storage space creation is entangled with the AGE key/crypto stack (GetActiveKey,
-// rekeys), which lives there and is not something to reimplement against the raw HTTP API.
-//
-// A Client serves several machine identities in one process. Each identity gets its own session
-// (keys parsed in memory, token source, API client), never shared with another; nothing of a key
-// is ever written to disk nor logged. Errors are classified by the library's errkind, the
-// classification retyc-cli prints with --json: the Is* predicates branch on the kind, never on the
-// text of the error.
+// Package retycclient wraps the `retyc` CLI binary as the CSI driver's only way to talk to the
+// Retyc API. Storage space creation is entangled with the CLI's AGE key/crypto stack (GetActiveKey,
+// rekeys) — that logic lives in retyc-cli's internal/service package, which this
+// module cannot import (Go internal-package visibility), and is not something to reimplement
+// against the raw HTTP API. Every call passes --json; retyc-cli prints a stable typed JSON
+// payload on stdout on success and a JSON error object on stderr on failure (non-zero exit):
+// {"error": "...", "kind": "...", "status": 400, "detail": "..."}. The kind is what this package
+// branches on, never the text of the error. The driver needs retyc-cli v1.7.0 or later (the
+// `space` commands).
 package retycclient
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
-	"runtime/debug"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
-
-	"k8s.io/klog/v2"
-
-	"github.com/retyc/retyc-cli/core/api"
-	"github.com/retyc/retyc-cli/core/config"
-	"github.com/retyc/retyc-cli/core/service"
 
 	"github.com/retyc/retycfs-k8s-csi/internal/identity"
 )
 
-// Options configure a Client.
-type Options struct {
-	// BaseURL is the Retyc API, e.g. https://api.retyc.com.
-	BaseURL string
-	// Insecure skips the TLS checks (development builds only, see main).
-	Insecure bool
-	// UserAgent of every request (see UserAgent).
-	UserAgent string
-	// RetryMaxWait and RetryMaxAttempts bound the replays of a request the API answers 429.
-	RetryMaxWait     time.Duration
-	RetryMaxAttempts int
-	// Timeout bounds every call but Enroll. Zero means no timeout.
-	Timeout time.Duration
-	// Transport replaces the library's base transport (tests); nil keeps it.
-	Transport http.RoundTripper
-	// MaxIdentities bounds the sessions kept, one per identity; zero means 256.
-	MaxIdentities int
-}
-
-// Client calls the Retyc API as one machine identity (see WithIdentity), or without one (Enroll).
+// Client execs a retyc binary as one machine account, with a fixed environment applied to every
+// invocation.
 type Client struct {
-	opts     Options
-	base     http.RoundTripper
-	sessions *sessions
-	identity *identity.Credentials
+	// BinPath is the path to the retyc binary.
+	BinPath string
+	// Env is the base environment of the subprocess; nil means the parent process environment.
+	// The variables of another identity (see identityEnv) are removed from it, and
+	// RETYC_MACHINE_DIR is set when Identity is.
+	Env []string
+	// Identity is the machine account the subprocess runs as: its files are written to a private
+	// directory for each invocation, removed once it exits. Nil runs without an identity (machine
+	// enroll).
+	Identity *identity.Credentials
+	// TempDir is where those directories are created; "" means os.TempDir().
+	TempDir string
+	// Timeout bounds every invocation but Enroll. Zero means no timeout.
+	Timeout time.Duration
 }
 
-// New returns a Client without an identity (see WithIdentity). The private CAs of the environment
-// (SSL_CERT_FILE, SSL_CERT_DIR) are loaded once, by the first call.
-func New(opts Options) (*Client, error) {
-	if u, err := url.Parse(opts.BaseURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return nil, fmt.Errorf("retycclient: the API base URL %q is not an http(s) URL", opts.BaseURL)
-	}
-	if opts.RetryMaxWait <= 0 {
-		opts.RetryMaxWait = config.DefaultRetryMaxWait
-	}
-	if opts.RetryMaxAttempts <= 0 {
-		opts.RetryMaxAttempts = config.DefaultRetryMaxAttempts
-	}
-	if opts.MaxIdentities <= 0 {
-		opts.MaxIdentities = 256
-	}
-	if err := initTLSRoots(); err != nil {
-		return nil, err
-	}
-
-	return &Client{opts: opts, base: baseTransport(opts), sessions: &sessions{max: opts.MaxIdentities}}, nil
+// New returns a Client that execs binPath with env applied on every call, without an identity
+// (see WithIdentity).
+func New(binPath string, env []string) *Client {
+	return &Client{BinPath: binPath, Env: env, Timeout: 60 * time.Second}
 }
 
-var (
-	tlsOnce sync.Once
-	errTLS  error
-)
-
-// initTLSRoots loads the private CAs of the environment into the library's transports.
-func initTLSRoots() error {
-	tlsOnce.Do(func() { errTLS = api.InitTLSRoots() })
-
-	return errTLS
-}
-
-// WithIdentity returns a copy of c that calls as creds, sharing c's sessions. c is unchanged.
+// WithIdentity returns a copy of c whose subprocesses run as creds. c itself is unchanged.
 func (c *Client) WithIdentity(creds *identity.Credentials) *Client {
 	clone := *c
-	clone.identity = creds
+	clone.Identity = creds
 
 	return &clone
 }
 
-// noPassphrase is the passphrase reader of a machine account: the library never asks one of it.
-func noPassphrase() (string, error) {
-	return "", fmt.Errorf("%w: a machine account has no key passphrase", config.ErrMachineConfig)
+// Error is returned when the retyc CLI exits non-zero. Message is the "error" of the JSON object
+// retyc prints on stderr with --json, or the raw stderr text when no such object is found (e.g. a
+// crash before flag parsing).
+type Error struct {
+	Args    []string
+	Message string
+	// Kind is the CLI's stable classification of the error (the Kind* constants), "" when stderr
+	// carried no JSON at all. The Is* predicates branch on it, never on the text of Message.
+	Kind string
+	// Status is the HTTP status of an API refusal, 0 for any other error.
+	Status int
+	// Detail is the API's own wording of a refusal: informative only, it may change.
+	Detail string
+	// ExitCode is the CLI's exit code, -1 when it did not exit on its own (killed, not started).
+	ExitCode int
 }
 
-// call runs fn with the session of c's identity, bounded by c's timeout, and classifies its error.
-// A 401 of the API is replayed once with a new access token before the account is taken for
-// refused; a refused account or a refused configuration drops the session. A panic of the library
-// becomes an error.
-func (c *Client) call(ctx context.Context, op string, fn func(ctx context.Context, s *session) error) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			klog.Errorf("retycclient: %s panicked: %v\n%s", op, r, debug.Stack())
-			err = &Error{Op: op, Message: fmt.Sprintf("internal error: %v", r), Kind: KindError}
-			// The session may be left half updated.
-			if c.identity != nil {
-				c.sessions.forget(c.identity)
+func (e *Error) Error() string {
+	return fmt.Sprintf("retyc %s: %s", strings.Join(e.Args, " "), e.Message)
+}
+
+// Exit codes of the CLI that say retrying cannot help (sysexits.h, a stable contract of retyc-cli).
+const (
+	// ExitMachineRefused (77, EX_NOPERM): the machine account is disabled or deleted.
+	ExitMachineRefused = 77
+	// ExitConfig (78, EX_CONFIG): the configuration is refused (machine files, their modes, the AGE
+	// key not the account's active one, a token variable alongside the machine account) or, for
+	// machine enroll, the request was denied.
+	ExitConfig = 78
+)
+
+// Sentinels matched by errors.Is on an *Error.
+var (
+	// ErrMachineRefused: the Retyc side refuses the machine account, disabled or deleted (exit
+	// code 77, or kind auth_required/unauthenticated). Disabling is reversible, with the same keys.
+	ErrMachineRefused = errors.New("machine account refused by Retyc (disabled or deleted)")
+	// ErrConfig: the configuration of the machine account is refused (exit code 78, kind config).
+	ErrConfig = errors.New("machine account configuration refused")
+	// ErrEnrollmentExpired: the enrollment request expired unanswered; enrolling again in the same
+	// directory reuses its keys.
+	ErrEnrollmentExpired = errors.New("machine enrollment expired")
+	// ErrEnrollmentDenied: an administrator denied the enrollment request.
+	ErrEnrollmentDenied = errors.New("machine enrollment denied")
+)
+
+// Is matches the sentinels above, from the kind of the error and its exit code.
+func (e *Error) Is(target error) bool {
+	switch target {
+	case ErrEnrollmentDenied:
+		return e.Kind == KindEnrollmentDenied
+	case ErrEnrollmentExpired:
+		return e.Kind == KindEnrollmentExpired
+	case ErrMachineRefused:
+		return e.ExitCode == ExitMachineRefused || e.Kind == KindAuthRequired || e.Kind == KindUnauthenticated
+	case ErrConfig:
+		// A denied enrollment exits 78 too, but is told apart by its kind.
+		return e.Kind == KindConfig || (e.ExitCode == ExitConfig && e.Kind != KindEnrollmentDenied)
+	}
+
+	return false
+}
+
+// The kinds of the CLI's JSON errors this driver tells apart (doc/commands.md of retyc-cli, "Errors
+// in JSON"). A kind is never renamed nor given another meaning; one unknown here matches none of
+// the predicates below, like the CLI's generic "error". lost_writes is left out: the mount pods
+// run without --json, and their exit code says it (75).
+const (
+	KindAuthRequired     = "auth_required"
+	KindConfig           = "config"
+	KindRateLimited      = "rate_limited"
+	KindStorageExceeded  = "storage_exceeded"
+	KindPlanExceeded     = "plan_exceeded"
+	KindCapacityTooSmall = "capacity_too_small"
+	KindCapacityShrink   = "capacity_shrink"
+	KindUnauthenticated  = "unauthenticated"
+	KindForbidden        = "forbidden"
+	KindNotFound         = "not_found"
+	KindGone             = "gone"
+	KindInvalid          = "invalid"
+	KindCLITooOld        = "cli_too_old"
+	KindConflict         = "conflict"
+	// The refusals of machine enroll.
+	KindEnrollmentExpired = "enrollment_expired"
+	KindEnrollmentDenied  = "enrollment_denied"
+)
+
+// hasKind reports whether err is a CLI error of one of kinds.
+func hasKind(err error, kinds ...string) bool {
+	var e *Error
+
+	return errors.As(err, &e) && slices.Contains(kinds, e.Kind)
+}
+
+// IsStorageExhausted reports whether err is a refusal for lack of storage: a reservation the
+// owner's plan cannot hold (plan_exceeded) or, by prudence, a write refused for lack of storage
+// (storage_exceeded).
+func IsStorageExhausted(err error) bool { return hasKind(err, KindPlanExceeded, KindStorageExceeded) }
+
+// IsValidation reports whether err is the API's validation refusing the request: kind invalid (a
+// 400 or 422 the CLI does not classify further).
+func IsValidation(err error) bool { return hasKind(err, KindInvalid) }
+
+// IsCapacityRefused reports whether err is a reservation below the API's minimum
+// (capacity_too_small).
+func IsCapacityRefused(err error) bool { return hasKind(err, KindCapacityTooSmall) }
+
+// IsNotEnlarged reports whether err is the API's refusal to shrink a storage reservation
+// (capacity_shrink).
+func IsNotEnlarged(err error) bool { return hasKind(err, KindCapacityShrink) }
+
+// IsNotFound reports whether err is a missing resource, the API's 404 or 410 (not_found, gone).
+func IsNotFound(err error) bool { return hasKind(err, KindNotFound, KindGone) }
+
+// IsMachineRefused reports whether the machine account is refused, disabled or deleted (exit code
+// 77): see ErrMachineRefused.
+func IsMachineRefused(err error) bool { return errors.Is(err, ErrMachineRefused) }
+
+// IsConfig reports whether the machine account's configuration is refused (exit code 78): see
+// ErrConfig.
+func IsConfig(err error) bool { return errors.Is(err, ErrConfig) }
+
+// IsConflict reports whether the API answered 409 (conflict).
+func IsConflict(err error) bool { return hasKind(err, KindConflict) }
+
+// IsForbidden reports whether the API answered 403 (a viewer, a storage space over its plan).
+func IsForbidden(err error) bool { return hasKind(err, KindForbidden) }
+
+// IsRateLimited reports whether the API's rate limit held after the CLI's own retries.
+func IsRateLimited(err error) bool { return hasKind(err, KindRateLimited) }
+
+// IsCLITooOld reports whether the API refused this CLI as older than the minimum it accepts (426).
+func IsCLITooOld(err error) bool { return hasKind(err, KindCLITooOld) }
+
+// stderrError is the JSON object retyc prints on stderr with --json.
+type stderrError struct {
+	Error  string `json:"error"`
+	Kind   string `json:"kind"`
+	Status int    `json:"status"`
+	Detail string `json:"detail"`
+}
+
+// parseStderrError extracts the JSON error object from stderr. The CLI's contract: the error object
+// is the last line of stderr, after any text warnings. Should something follow it all the same, the
+// object is searched for in the whole of stderr. Without one (a crash, a CLI killed at its timeout),
+// Error is the cleaned stderr text and the rest is zero.
+func parseStderrError(stderr []byte) stderrError {
+	lines := bytes.Split(bytes.TrimSpace(stderr), []byte("\n"))
+	if last := bytes.TrimSpace(lines[len(lines)-1]); len(last) > 0 && last[0] == '{' {
+		var payload stderrError
+		if err := json.Unmarshal(last, &payload); err == nil && payload.Error != "" {
+			return payload
+		}
+	}
+	// Not the last line: try every '{' from the first one on. The payload's own message may embed
+	// JSON (the API error body, e.g. {"detail":"Dataroom not found"}), so the *last* '{' is usually
+	// wrong.
+	for idx := bytes.IndexByte(stderr, '{'); idx >= 0; {
+		// Decode stops after the first value: whatever follows the object is ignored.
+		var payload stderrError
+		if err := json.NewDecoder(bytes.NewReader(stderr[idx:])).Decode(&payload); err == nil && payload.Error != "" {
+			return payload
+		}
+		next := bytes.IndexByte(stderr[idx+1:], '{')
+		if next < 0 {
+			break
+		}
+		idx += 1 + next
+	}
+
+	return stderrError{Error: strings.TrimSpace(stripANSI(string(stderr)))}
+}
+
+// stripANSI removes CSI escape sequences (ESC '[' params… final-byte), other two-byte ESC
+// sequences, and carriage returns.
+func stripANSI(s string) string {
+	var b strings.Builder
+	const (
+		text = iota
+		afterEsc
+		inCSI
+	)
+	state := text
+	for _, r := range s {
+		switch state {
+		case afterEsc:
+			if r == '[' {
+				state = inCSI
+			} else {
+				state = text // two-byte escape (ESC x): drop x and resume
+			}
+		case inCSI:
+			if r >= 0x40 && r <= 0x7E { // final byte
+				state = text
+			}
+		default:
+			switch r {
+			case 0x1b:
+				state = afterEsc
+			case '\r':
+			default:
+				b.WriteRune(r)
 			}
 		}
-	}()
-	if c.identity == nil {
-		return classify(op, fmt.Errorf("%w: no identity", config.ErrMachineConfig))
-	}
-	if c.opts.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.opts.Timeout)
-		defer cancel()
-	}
-	s, err := c.sessions.get(c, c.identity)
-	if err != nil {
-		return classify(op, err)
-	}
-	err = fn(ctx, s)
-	if httpErr, ok := errors.AsType[*api.HTTPError](err); ok && httpErr.Status == http.StatusUnauthorized {
-		s.src.Expire()
-		err = fn(ctx, s)
-	}
-	err = classify(op, err)
-	if IsMachineRefused(err) || IsConfig(err) {
-		c.sessions.forget(c.identity)
 	}
 
-	return err
+	return b.String()
 }
 
-// checkSpaceID refuses an ID that is not one segment of a URL path: the library puts it in the
-// request's path as is, and "X/user/U" would name another resource of the API. No storage space
-// has such an ID: it is reported as not found (a DeleteVolume of it succeeds, idempotent).
-func checkSpaceID(op, id string) error {
-	if id == "" || strings.ContainsAny(id, "/?#%\\ \t\r\n") {
-		return &Error{Op: op, Message: fmt.Sprintf("invalid storage space ID %q", id), Kind: KindNotFound}
+// run execs `retyc --json <args...>` and decodes stdout into out (skipped when out is nil).
+func (c *Client) run(ctx context.Context, out any, args ...string) error {
+	if c.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.Timeout)
+		defer cancel()
+	}
+	var stdout bytes.Buffer
+	if err := c.exec(ctx, &stdout, args...); err != nil {
+		return err
+	}
+
+	if out == nil {
+		return nil
+	}
+
+	if err := json.Unmarshal(stdout.Bytes(), out); err != nil {
+		return fmt.Errorf("decoding retyc %s output: %w", strings.Join(args, " "), err)
 	}
 
 	return nil
 }
 
-// SpaceCreateResult is the storage space created.
+// exec runs `retyc --json <args...>` as c.Identity, stdout to stdout, and returns an *Error when the
+// CLI fails. The identity's files are written to a fresh 0700 directory removed once it exits: no
+// two calls share one, and nothing of a key is ever logged.
+func (c *Client) exec(ctx context.Context, stdout *bytes.Buffer, args ...string) error {
+	env, cleanup, err := c.environ()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	fullArgs := append([]string{"--json"}, args...)
+	//nolint:gosec // G204: BinPath and args are controller-configured, not user input
+	cmd := exec.CommandContext(ctx, c.BinPath, fullArgs...)
+	cmd.Env = env
+
+	var stderr bytes.Buffer
+	cmd.Stdout = stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		return cliError(args, err, stderr.Bytes())
+	}
+
+	return nil
+}
+
+// cliError builds the *Error of a failed run from its stderr and exit status.
+func cliError(args []string, runErr error, stderr []byte) *Error {
+	payload := parseStderrError(stderr)
+	if payload.Error == "" {
+		payload.Error = runErr.Error()
+	}
+	code := -1
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) {
+		code = exitErr.ExitCode()
+	}
+
+	return &Error{
+		Args: args, Message: payload.Error, Kind: payload.Kind, Status: payload.Status, Detail: payload.Detail,
+		ExitCode: code,
+	}
+}
+
+// identityEnv are the variables that select an identity of the CLI. They are removed from the base
+// environment: RETYC_TOKEN or RETYC_KEY_PASSPHRASE alongside a machine account is refused (78), and
+// the others would override the files of c.Identity.
+var identityEnv = []string{
+	"RETYC_TOKEN", "RETYC_KEY_PASSPHRASE", identity.MachineDirKey,
+	"RETYC_CLIENT_ID", "RETYC_TOKEN_ENDPOINT", "RETYC_CLIENT_KEY_FILE", "RETYC_AGE_KEY_FILE",
+	// A file of variables the CLI would load in their place.
+	"RETYC_ENV_FILE",
+}
+
+// environ returns the environment of a subprocess and the function that removes its identity
+// directory.
+func (c *Client) environ() ([]string, func(), error) {
+	base := c.Env
+	if base == nil {
+		base = os.Environ()
+	}
+	env := slices.DeleteFunc(slices.Clone(base), func(kv string) bool {
+		k, _, _ := strings.Cut(kv, "=")
+
+		return slices.Contains(identityEnv, k)
+	})
+	if c.Identity == nil {
+		return env, func() {}, nil
+	}
+	dir, err := os.MkdirTemp(c.TempDir, "retyc-machine-") // 0700
+	if err != nil {
+		return nil, nil, fmt.Errorf("creating the identity directory: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) } //nolint:gosec // G703: the directory MkdirTemp just created
+	if err := c.Identity.Materialize(dir); err != nil {
+		cleanup()
+
+		return nil, nil, err
+	}
+
+	return append(env, identity.MachineDirKey+"="+dir), cleanup, nil
+}
+
+// SpaceCreateResult mirrors retyc's dataroomCreateJSON (cmd/dataroom.go).
 type SpaceCreateResult struct {
-	ID    string
-	Title string
+	ID    string `json:"id"`
+	Title string `json:"title"`
 }
 
 // CreateSpace creates a new storage space titled title (the CSI volume name, always unique). A
-// non-nil capacity reserves that many bytes on the owner's plan; a non-nil versioning sets it.
-// Nil leaves the API's default.
+// non-nil capacity reserves that many bytes on the owner's plan (--storage-capacity); a non-nil
+// versioning sets --versioning=true|false. Nil leaves the CLI's default.
 func (c *Client) CreateSpace(
 	ctx context.Context, title string, capacity *int64, versioning *bool,
 ) (*SpaceCreateResult, error) {
-	var result *service.CreateDataroomResult
-	err := c.call(ctx, "space create", func(ctx context.Context, s *session) error {
-		var err error
-		result, err = service.CreateDataroom(ctx, s.cfg, s.api, title,
-			api.DataroomOptions{StorageCapacity: capacity, VersioningEnabled: versioning}, noPassphrase)
-
-		return err
-	})
-	if err != nil {
+	args := append([]string{"space", "create", "--title", title}, settingArgs(capacity, versioning)...)
+	var result SpaceCreateResult
+	if err := c.run(ctx, &result, args...); err != nil {
 		return nil, err
 	}
-	for _, w := range result.Warnings {
-		klog.Warningf("retyc space create %s: %s", result.ID, w)
-	}
 
-	return &SpaceCreateResult{ID: result.ID, Title: result.Title}, nil
+	return &result, nil
 }
 
-// UpdateSpace changes the storage reservation and/or the versioning of storage space id; only the
-// non-nil settings are sent, and with both nil nothing is. The reservation can only be enlarged:
-// the API refuses a shrink (capacity_shrink) and accepts the current value without effect.
+// UpdateSpace changes the storage reservation and/or the versioning of storage space id through
+// `space set`; only the non-nil settings are sent, and with both nil nothing runs. -y is
+// mandatory alongside --json: disabling versioning asks for a confirmation the CLI refuses to
+// prompt for with --json. The reservation can only be enlarged: the API refuses a shrink
+// (capacity_shrink) and accepts the current value without effect.
 func (c *Client) UpdateSpace(ctx context.Context, id string, capacity *int64, versioning *bool) error {
-	if capacity == nil && versioning == nil {
+	settings := settingArgs(capacity, versioning)
+	if len(settings) == 0 {
 		return nil
 	}
+	args := append([]string{"space", "set", "retyc://" + id}, settings...)
 
-	if err := checkSpaceID("space set", id); err != nil {
-		return err
-	}
-
-	return c.call(ctx, "space set", func(ctx context.Context, s *session) error {
-		_, err := service.UpdateDataroom(ctx, s.api, id, api.DataroomUpdate{
-			DataroomOptions: api.DataroomOptions{StorageCapacity: capacity, VersioningEnabled: versioning},
-		})
-
-		return err
-	})
+	// The JSON printed on success is not needed: the change either applied or failed.
+	return c.run(ctx, nil, append(args, "-y")...)
 }
 
-// SpaceDeleteResult is the storage space deleted.
+// settingArgs renders the optional storage space settings shared by `space create` and `space set`.
+func settingArgs(capacity *int64, versioning *bool) []string {
+	var args []string
+	if capacity != nil {
+		args = append(args, "--storage-capacity", FormatSize(*capacity))
+	}
+	if versioning != nil {
+		// A boolean flag only takes its value in the --flag=value form.
+		args = append(args, "--versioning="+strconv.FormatBool(*versioning))
+	}
+
+	return args
+}
+
+// FormatSize renders bytes for --storage-capacity in the largest binary unit that divides it
+// exactly (the CLI reads binary units: 50G = 50GiB), so the value is never rounded: 10Gi gives
+// "10GiB", 1500Mi gives "1500MiB", an odd byte count gives "<n>B". Every suffix emitted (B, KiB,
+// MiB, GiB, TiB) is accepted by the CLI's ui.ParseSize, which also takes a bare byte count; it
+// refuses zero and negative sizes, so callers must only pass bytes > 0 (0 renders "0B", rejected).
+func FormatSize(bytes int64) string {
+	units := []struct {
+		suffix string
+		size   int64
+	}{{"TiB", 1 << 40}, {"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10}}
+	for _, u := range units {
+		if bytes > 0 && bytes%u.size == 0 {
+			return strconv.FormatInt(bytes/u.size, 10) + u.suffix
+		}
+	}
+
+	return strconv.FormatInt(bytes, 10) + "B"
+}
+
+// SpaceDeleteResult mirrors the anonymous JSON struct returned by `space rm` on a root URI. The CLI
+// keeps the JSON key dataroom_id.
 type SpaceDeleteResult struct {
-	SpaceID      string
-	URI          string
-	DeletedCount int
+	SpaceID      string `json:"dataroom_id"`
+	URI          string `json:"uri"`
+	DeletedCount int    `json:"deleted_count"`
 }
 
-// DeleteSpace deletes the whole storage space identified by id.
+// DeleteSpace deletes the whole storage space (root URI) identified by id. -y is mandatory
+// alongside --json: retyc's confirm() refuses to prompt interactively when --json is set.
 func (c *Client) DeleteSpace(ctx context.Context, id string) (*SpaceDeleteResult, error) {
-	if err := checkSpaceID("space rm", id); err != nil {
-		return nil, err
-	}
-	err := c.call(ctx, "space rm", func(ctx context.Context, s *session) error {
-		return s.api.DeleteDataroom(ctx, id)
-	})
-	if err != nil {
+	var result SpaceDeleteResult
+	uri := "retyc://" + id
+	if err := c.run(ctx, &result, "space", "rm", uri, "-y"); err != nil {
 		return nil, err
 	}
 
-	return &SpaceDeleteResult{SpaceID: id, URI: "retyc://" + id, DeletedCount: 1}, nil
+	return &result, nil
 }
 
-// Space is a storage space (only the fields this driver needs).
+// Space mirrors internal/api.Dataroom (only the fields this driver needs).
 type Space struct {
-	ID        string
-	Title     string
-	CreatedAt time.Time
+	ID        string    `json:"id"`
+	Title     string    `json:"title"`
+	CreatedAt time.Time `json:"created_at"`
 	// StorageCapacity is the reserved capacity in bytes; nil when the storage space is bounded by the
 	// owner's plan instead (no reservation).
-	StorageCapacity *int64
+	StorageCapacity *int64 `json:"storage_capacity,omitempty"`
 	// VersioningEnabled is nil when the API predates the setting (versioning on).
-	VersioningEnabled *bool
+	VersioningEnabled *bool `json:"versioning_enabled,omitempty"`
 }
 
 // SpaceList is the result of ListSpaces.
@@ -245,62 +480,46 @@ type SpaceList struct {
 	Items []Space
 }
 
-// ListSpaces returns every storage space visible to the identity, all pages walked.
+// spacePage mirrors retyc's pagedJSON[api.Dataroom].
+type spacePage struct {
+	Items []Space `json:"items"`
+	Total int     `json:"total"`
+	Page  int     `json:"page"`
+	Pages int     `json:"pages"`
+}
+
+// ListSpaces returns every storage space visible to the authenticated identity: `retyc space ls`
+// walks all the pages itself and prints them as one list.
 func (c *Client) ListSpaces(ctx context.Context) (*SpaceList, error) {
-	var list SpaceList
-	err := c.call(ctx, "space ls", func(ctx context.Context, s *session) error {
-		result, err := service.ListDatarooms(ctx, s.api)
-		if err != nil {
-			return err
-		}
-		list.Items = make([]Space, 0, len(result.Items))
-		for _, d := range result.Items {
-			list.Items = append(list.Items, Space{
-				ID: d.ID, Title: d.Title, CreatedAt: d.CreatedAt,
-				StorageCapacity: d.StorageCapacity, VersioningEnabled: d.VersioningEnabled,
-			})
-		}
-
-		return nil
-	})
-	if err != nil {
+	var page spacePage
+	if err := c.run(ctx, &page, "space", "ls"); err != nil {
 		return nil, err
 	}
 
-	return &list, nil
+	return &SpaceList{Items: page.Items}, nil
 }
 
-// UserQuota is the identity's quota, whose field names follow the API (count_dataroom: the storage
-// spaces). Nil MaxCountDataroom/MaxCountShare means unlimited. There is no per-space size cap in
-// the API — only these account-wide totals.
+// UserQuota mirrors internal/api.UserQuota, whose field names follow the API (count_dataroom: the
+// storage spaces). Nil MaxCountDataroom/MaxCountShare means unlimited. There is no per-space size
+// cap in the API — only these account-wide totals.
 type UserQuota struct {
-	CountShare       int
-	MaxCountShare    *int
-	CountDataroom    int
-	MaxCountDataroom *int
-	UsedStorage      int64
-	MaxStorage       int64
-	IsUploadReadOnly bool
+	CountShare       int   `json:"count_share"`
+	MaxCountShare    *int  `json:"max_count_share"`
+	CountDataroom    int   `json:"count_dataroom"`
+	MaxCountDataroom *int  `json:"max_count_dataroom"`
+	UsedStorage      int64 `json:"used_storage"`
+	MaxStorage       int64 `json:"max_storage"`
+	IsUploadReadOnly bool  `json:"is_upload_read_only"`
 }
 
-// Quota returns the identity's current quota usage/limits.
+// Quota returns the authenticated user's current quota usage/limits.
 func (c *Client) Quota(ctx context.Context) (*UserQuota, error) {
-	var q *api.UserQuota
-	err := c.call(ctx, "user quota", func(ctx context.Context, s *session) error {
-		var err error
-		q, err = s.api.GetQuota(ctx)
-
-		return err
-	})
-	if err != nil {
+	var q UserQuota
+	if err := c.run(ctx, &q, "user", "quota"); err != nil {
 		return nil, err
 	}
 
-	return &UserQuota{
-		CountShare: q.CountShare, MaxCountShare: q.MaxCountShare, CountDataroom: q.CountDataroom,
-		MaxCountDataroom: q.MaxCountDataroom, UsedStorage: q.UsedStorage, MaxStorage: q.MaxStorage,
-		IsUploadReadOnly: q.IsUploadReadOnly,
-	}, nil
+	return &q, nil
 }
 
 // HasSpaceQuota reports whether one more storage space can be created.
@@ -308,70 +527,84 @@ func (q *UserQuota) HasSpaceQuota() bool {
 	return q.MaxCountDataroom == nil || q.CountDataroom < *q.MaxCountDataroom
 }
 
-// AuthStatusCheck obtains an access token for the machine account and checks that its AGE key is
-// the account's active one, as `retyc auth status` does: a machine refused wraps
-// ErrMachineRefused, a key mismatch ErrConfig.
-func (c *Client) AuthStatusCheck(ctx context.Context) error {
-	return c.call(ctx, "auth status", func(ctx context.Context, s *session) error {
-		st, err := service.MachineAuthStatus(ctx, s.api, s.src, s.id)
-		if err == nil && st.Refused && st.RefusedBy == service.RefusedByAPI {
-			// The API's 401 is told as Refused, not as the error call replays: the cached token
-			// may be the one refused, so it is replaced once here, as call does for the others. A
-			// refusal of the identity provider is final: asking it again would not change it.
-			s.src.Expire()
-			st, err = service.MachineAuthStatus(ctx, s.api, s.src, s.id)
-		}
-		if err != nil {
-			return err
-		}
-		if st.Refused {
-			return &Error{Op: "auth status", Message: "not authenticated: " + ErrMachineRefused.Error(), Kind: KindAuthRequired}
-		}
-
-		return nil
-	})
+// AuthStatus mirrors retyc's authStatusJSON (cmd/output.go).
+type AuthStatus struct {
+	Authenticated bool   `json:"authenticated"`
+	Offline       bool   `json:"offline"`
+	Reason        string `json:"reason,omitempty"`
 }
 
-// Roles of a storage space member.
+// reasonMachineRevoked is the reason of `auth status` for a machine account refused.
+const reasonMachineRevoked = "machine_revoked"
+
+// AuthStatusCheck runs `retyc --json auth status`, which obtains a token for the machine account
+// and checks that its AGE key is the account's active one, and fails when it is not authenticated:
+// a machine refused (reason machine_revoked) wraps ErrMachineRefused. The CLI exits 0 either way:
+// the verdict is in the JSON.
+func (c *Client) AuthStatusCheck(ctx context.Context) error {
+	var st AuthStatus
+	if err := c.run(ctx, &st, "auth", "status"); err != nil {
+		return err
+	}
+	if st.Reason == reasonMachineRevoked {
+		return fmt.Errorf("retyc not authenticated: %w", ErrMachineRefused)
+	}
+	if !st.Authenticated {
+		return fmt.Errorf("retyc not authenticated: %s", st.Reason)
+	}
+
+	return nil
+}
+
+// Roles of a storage space member (`space user add --role`).
 const (
 	RoleViewer = "viewer"
 	RoleEditor = "editor"
 	RoleAdmin  = "admin"
 )
 
-// AddMember adds email to storage space id with role, and rekeys the space for it.
+// AddMember adds email to storage space id with role, and rekeys the space for it. The positional
+// arguments follow "--", so that an e-mail starting with "-" is never taken for a flag.
 func (c *Client) AddMember(ctx context.Context, spaceID, email, role string) error {
-	if err := checkSpaceID("space user add", spaceID); err != nil {
-		return err
-	}
-
-	return c.call(ctx, "space user add", func(ctx context.Context, s *session) error {
-		return service.AddDataroomUser(ctx, s.cfg, s.api, spaceID, email, role, noPassphrase)
-	})
+	return c.run(ctx, nil, "space", "user", "add", "--role", role, "--", spaceID, email)
 }
 
-// Events of an enrollment.
+// Events of `machine enroll --json`, one JSON object per line on stdout.
 const (
-	EnrollPending  = service.EnrollPending
-	EnrollApproved = service.EnrollApproved
-	EnrollDenied   = service.EnrollDenied
-	EnrollExpired  = service.EnrollExpired
+	EnrollPending  = "pending"
+	EnrollApproved = "approved"
+	EnrollDenied   = "denied"
+	EnrollExpired  = "expired"
 )
 
-// EnrollEvent is one step of an enrollment. Only Event is always set: the other fields belong to
-// the events that carry them.
+// EnrollEvent is one line of `machine enroll --json`. Only Event is always set: the other fields
+// belong to the events that carry them.
 type EnrollEvent struct {
-	Event          string
-	EnrollmentID   string
-	Fingerprint    string
-	ApprovalURI    string
-	ExpiresAt      time.Time
-	MachineID      string
-	OrganizationID string
-	ClientID       string
+	Event          string    `json:"event"`
+	EnrollmentID   string    `json:"enrollment_id,omitempty"`
+	Fingerprint    string    `json:"fingerprint,omitempty"`
+	ApprovalURI    string    `json:"approval_uri,omitempty"`
+	ExpiresAt      time.Time `json:"expires_at,omitzero"`
+	MachineID      string    `json:"machine_id,omitempty"`
+	OrganizationID string    `json:"organization_id,omitempty"`
+	ClientID       string    `json:"client_id,omitempty"`
 }
 
-// EnrollParams are the arguments of an enrollment. Name and ClusterUID are optional.
+// ParseEnrollEvent decodes one line of `machine enroll --json`. A line without an event is an
+// error; an unknown event is returned as is, for the caller to ignore.
+func ParseEnrollEvent(line []byte) (EnrollEvent, error) {
+	var ev EnrollEvent
+	if err := json.Unmarshal(bytes.TrimSpace(line), &ev); err != nil {
+		return EnrollEvent{}, fmt.Errorf("decoding a machine enroll event: %w", err)
+	}
+	if ev.Event == "" {
+		return EnrollEvent{}, errors.New("decoding a machine enroll event: no event")
+	}
+
+	return ev, nil
+}
+
+// EnrollParams are the arguments of `machine enroll`. Name and ClusterUID are optional.
 type EnrollParams struct {
 	OrganizationID string
 	Dir            string
@@ -379,47 +612,49 @@ type EnrollParams struct {
 	ClusterUID     string
 }
 
-// enrollParams validates p as retyc-cli's machine enroll does, before any network call: the
-// machine's name defaults to the host name.
-func enrollParams(p EnrollParams) (service.EnrollParams, error) {
-	out := service.EnrollParams{OrganizationID: p.OrganizationID, Dir: p.Dir, DisplayName: p.Name}
-	if out.DisplayName == "" {
-		name, err := service.DefaultMachineName()
-		if err != nil {
-			return service.EnrollParams{}, err
-		}
-		out.DisplayName = name
+// Enroll runs `retyc --json machine enroll` in p.Dir and calls emit with each event as it comes
+// (pending first, then approved, denied or expired). It blocks until the CLI exits, which can take
+// as long as the request lives: c.Timeout does not apply, only ctx. It returns nil once approved;
+// an *Error otherwise, ErrEnrollmentExpired (run it again with the same directory: its keys are
+// reused) or ErrEnrollmentDenied for those outcomes. A line that is not an event is skipped. The
+// client's identity is not used: enrolling needs no login.
+func (c *Client) Enroll(ctx context.Context, p EnrollParams, emit func(EnrollEvent)) error {
+	args := []string{"machine", "enroll", "--org", p.OrganizationID, "--output-dir", p.Dir}
+	if p.Name != "" {
+		args = append(args, "--name", p.Name)
 	}
 	if p.ClusterUID != "" {
-		uid := p.ClusterUID
-		out.ClusterUID = &uid
+		args = append(args, "--cluster-uid", p.ClusterUID)
 	}
-
-	return service.ValidateEnrollParams(out)
-}
-
-// Enroll enrolls a machine account in p.Dir and calls emit with each event as it comes (pending
-// first, then approved, denied or expired). It blocks as long as the request lives: the client's
-// timeout does not apply, only ctx. It returns nil once approved; ErrEnrollmentExpired (enroll
-// again with the same directory: its keys are reused) or ErrEnrollmentDenied for those outcomes.
-// The client's identity is not used: enrolling needs no login.
-func (c *Client) Enroll(ctx context.Context, p EnrollParams, emit func(EnrollEvent)) (err error) {
-	const op = "machine enroll"
-	defer func() {
-		if r := recover(); r != nil {
-			klog.Errorf("retycclient: %s panicked: %v\n%s", op, r, debug.Stack())
-			err = &Error{Op: op, Message: fmt.Sprintf("internal error: %v", r), Kind: KindError}
-		}
-	}()
-	params, err := enrollParams(p)
+	anonymous := *c
+	anonymous.Identity = nil
+	env, _, err := anonymous.environ()
 	if err != nil {
-		return classify(op, err)
+		return err
 	}
 
-	return classify(op, service.Enroll(ctx, c.apiClient(nil), params, func(ev service.EnrollEvent) {
-		emit(EnrollEvent{
-			Event: ev.Kind, EnrollmentID: ev.EnrollmentID, Fingerprint: ev.Fingerprint, ApprovalURI: ev.ApprovalURI,
-			ExpiresAt: ev.ExpiresAt, MachineID: ev.MachineID, OrganizationID: ev.OrganizationID, ClientID: ev.ClientID,
-		})
-	}))
+	//nolint:gosec // G204: BinPath and args are controller-configured, not user input
+	cmd := exec.CommandContext(ctx, c.BinPath, append([]string{"--json"}, args...)...)
+	cmd.Env = env
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return cliError(args, err, nil)
+	}
+	scanner := bufio.NewScanner(stdout)
+	for scanner.Scan() {
+		if ev, err := ParseEnrollEvent(scanner.Bytes()); err == nil {
+			emit(ev)
+		}
+	}
+	// Wait closes the pipe: read it to the end first.
+	if err := cmd.Wait(); err != nil {
+		return cliError(args, err, stderr.Bytes())
+	}
+
+	return scanner.Err()
 }

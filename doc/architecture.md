@@ -13,7 +13,7 @@ mount runs in its own pod, the **mount pod**, so that the node plugin holds no m
   claim's size, deletes it on `DeleteVolume`, enlarges it on `ControllerExpandVolume` and applies a
   VolumeAttributesClass on `ControllerModifyVolume`.
 - **Node plugin** (`--mode=node`, one per node): starts a mount pod per staged volume, bind-mounts the staging path
-  into every pod that uses the claim, and repairs what dies. It runs no retyc code.
+  into every pod that uses the claim, and repairs what dies. It runs no `retyc` process.
 - **Enroller** (`--mode=enroller`, one replica, its own service account): reconciles the `RetycIdentity` objects. For
   each one it runs `retyc machine enroll`, waits for an administrator of the Retyc organization to approve the machine,
   stores the keys in a Secret of the driver's namespace, and checks the machine every 5 minutes (every 30 s while Retyc
@@ -23,9 +23,8 @@ mount runs in its own pod, the **mount pod**, so that the node plugin holds no m
   `ghcr.io/retyc/retyc-cli` image. The pod **is** the mount.
 - **Sidecars**: the standard `csi-provisioner`, `csi-resizer` and `csi-node-driver-registrar` from kubernetes-csi.
 
-The controller and the enroller call the Retyc API through the Go library `github.com/retyc/retyc-cli/core`, linked into the
-driver, at the same version as the image of the mount pods (the chart's `mount.image`, checked in CI). The controller
-image holds no `retyc` binary; the machine keys stay in the controller's memory.
+The driver never speaks to the Retyc API itself: every operation goes through the same vetted `retyc` binary the CLI
+team ships, embedded in the controller image (`COPY --from` the retyc-cli image) and run as the mount pods' image.
 
 ## Components
 
@@ -38,11 +37,11 @@ image holds no `retyc` binary; the machine keys stay in the controller's memory.
 | `retycfs-k8s-csi --mode=node`       | `DaemonSet`, privileged                                        | `NodeStageVolume`, `NodePublishVolume`, their inverses, `NodeGetVolumeStats`; manages the mount pods             |
 | `csi-node-driver-registrar`         | sidecar of the node plugin                                     | registers the driver socket with kubelet                                                                         |
 | mount pod `retycfs-mount-<hash>`    | `Pod` in the driver's namespace, pinned to its node            | `retyc fs mount` of one storage space on kubelet's staging path                                                  |
-| `retyc-cli/core` (Go library)       | linked into the driver (controller, enroller); the `retyc` binary is the image of the mount pods | every interaction with the Retyc API and all cryptography                                                        |
+| `retyc`                             | controller image, and image of the mount pods                  | every interaction with the Retyc API and all cryptography                                                        |
 
-The three modes are the same binary and the same image. The controller calls the library for
-`space create|set|rm|ls` and `user quota`; the node plugin only talks to the Kubernetes API and
-to the mount pods' `/readyz`. The enroller talks to the Kubernetes API and enrolls machines through the library and
+The three modes are the same binary and the same image. The controller runs `retyc --json space
+create|set|rm|ls` and `user quota` as short-lived subprocesses; the node plugin only talks to the Kubernetes API and
+to the mount pods' `/readyz`. The enroller talks to the Kubernetes API and runs `retyc machine enroll` and
 `retyc auth status`.
 
 ## Identities
@@ -83,7 +82,8 @@ class declares
 `csi.storage.k8s.io/node-stage-secret-name` (or the PV names a node-stage secret kubelet did not send): a tenant's
 volume is never mounted with the cluster-wide machine (see [configuration.md](configuration.md#static-pvs)).
 
-The controller keeps each request's identity keys in memory. The enroller still writes its enrollment directory. On the node, every mount pod gets its own Secret, `retycfs-mount-<hash>-<suffix>`, holding the
+The controller runs each `retyc` subprocess with the request's identity, written in a `0700` in-memory directory
+(`RETYC_MACHINE_DIR`). On the node, every mount pod gets its own Secret, `retycfs-mount-<hash>-<suffix>`, holding the
 identity's files (the default one, or a copy of the tenant's received at stage) and, with Redis,
 `RETYC_CACHE_REDIS_URL`. The files are projected in the pod (`RETYC_MACHINE_DIR`, mode owner-read). The Secret is
 created
@@ -143,10 +143,10 @@ is remounted, and `retycfs_csi_mount_pod_outdated` counts them.
 
 The only mutable parameter is `versioning` (`true` or `false`), from a VolumeAttributesClass (Kubernetes 1.34+). It is
 applied at creation (`mutable_parameters`) and whenever the claim's `volumeAttributesClassName` changes
-(`ControllerModifyVolume`, the update `retyc space set --versioning=<bool>` makes). A class without `versioning` changes nothing;
+(`ControllerModifyVolume`, `retyc space set --versioning=<bool> -y`). A class without `versioning` changes nothing;
 an unknown key is refused. With versioning, every `close` of a written file stores a version. **Turning it off is
-destructive**: the driver applies it without the confirmation the CLI asks for, and the next completed upload of each
-file deletes its older versions.
+destructive**: the driver confirms the CLI's prompt on the caller's behalf, and the next completed upload of each file
+deletes its older versions.
 
 ### Errors of the controller
 
@@ -158,21 +158,21 @@ file deletes its older versions.
 | `limit_bytes` below 20 GiB or below the request; reservation the API refuses to shrink (`capacity_shrink`) or below its minimum (`capacity_too_small`)                                                                | `OutOfRange`         |
 | account read-only, storage space count reached, no storage left on the plan (`plan_exceeded`, `storage_exceeded`)                                                                                                     | `ResourceExhausted`  |
 | storage space of the same name with an incompatible reservation                                                                                                                                                       | `AlreadyExists`      |
-| no secrets and no default identity; identity incomplete; machine refused by Retyc (`auth_required`, `unauthenticated`: disabled or deleted); configuration refused (`config`); library refused as too old (`cli_too_old`)   | `FailedPrecondition` |
+| no secrets and no default identity; identity incomplete; machine refused by Retyc (`auth_required`, `unauthenticated`: disabled or deleted); configuration refused (`config`); CLI refused as too old (`cli_too_old`) | `FailedPrecondition` |
 | identity enrolled but awaiting approval                                                                                                                                                                               | `Unavailable`        |
 | API answered 403 (`forbidden`)                                                                                                                                                                                        | `PermissionDenied`   |
 | API rate limit (`rate_limited`)                                                                                                                                                                                       | `Unavailable`        |
 | storage space missing on expand or modify                                                                                                                                                                             | `NotFound`           |
-| anything else from the API or the library (`api_error`, `error`, an unknown kind)                                                                                                                                     | `Internal`           |
+| anything else from the CLI (`api_error`, `error`, an unknown kind)                                                                                                                                                    | `Internal`           |
 
 The provisioner and the resizer retry with their own backoff, and record the message as an event on the claim.
 
-Failures are told apart by their `kind` (in brackets above), from the Retyc library's `errkind`: the classification
-retyc-cli prints under `--json`, here computed on the library's typed errors (HTTP status, the API's `X-Error-Code`).
-`detail`, the API's wording, is only carried in the message, and the driver never reads the text of an error. A machine refused is `FailedPrecondition` rather than `Unauthenticated`: in gRPC the
+The CLI's failures are told apart by the `kind` of the JSON error it prints on stderr under `--json`
+(`{"error", "kind", "status", "code", "detail"}`, kinds in brackets above); `detail`, the API's wording, is only
+carried in the message, and the driver never reads the text of an error. A machine refused is `FailedPrecondition` rather than `Unauthenticated`: in gRPC the
 latter says that the RPC's caller (the sidecar) is not authenticated, while here it is the identity of the secrets that
-the Retyc API refuses, and its reactivation (or a new machine) is what it waits for. The Retyc library the driver
-links is the same release as the mount pods' retyc-cli image (`make helm-lint` checks it).
+the Retyc API refuses, and its reactivation (or a new machine) is what it waits for. The driver needs retyc-cli
+v1.7.0 or later (the `space` commands).
 
 `ControllerExpandVolume` reads the storage space's reservation before `space set`: the API accepts the current value
 without effect, but refuses a smaller one, and a reservation already at or above the request (enlarged elsewhere, or
@@ -405,7 +405,7 @@ PV's claim on another class. The driver still refuses an invalid claim at `Creat
   token and no passphrase exist, and each machine is approved by an administrator of the Retyc organization after
   comparing its fingerprint. The keys live in Secrets of the driver's namespace (`retycfs-identity`,
   `retycfs-identity-<namespace>`), which tenants cannot read: they hold only a `RetycIdentity`, with no access to the
-  Secret nor to the object's status. The keys are also in the memory of the controller and the enroller (the enroller writes its enrollment directory) and,
+  Secret nor to the object's status. The keys are also in a temporary in-memory directory of the `retyc` processes and,
   for every mount pod, in a **copy** in the driver's namespace (`retycfs-mount-*` Secrets), tenants' machines included.
   Whoever can read Secrets in that namespace has every machine's keys: keep its RBAC strict (no `get`/`list` on secrets
   for anyone but the controller, the node plugin, the enroller and cluster admins), use a namespace of its own
