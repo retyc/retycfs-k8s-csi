@@ -62,8 +62,8 @@ jobs:
       - name: Lint (values schema included)
         run: helm lint charts/retycfs-csi
 
-      # The controller's embedded retyc-cli and the mount pods' image must be the same release.
-      - name: retyc-cli version, Dockerfile vs chart
+      # The retyc-cli core library the driver links (go.mod) and the mount pods' image must be the same release.
+      - name: retyc-cli version, go.mod vs chart
         run: .github/scripts/check-cli-version.sh
 
       - name: Render in every identity and cache mode

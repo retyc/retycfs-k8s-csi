@@ -13,6 +13,7 @@ import (
 	"k8s.io/client-go/tools/record"
 
 	"github.com/retyc/retycfs-k8s-csi/internal/identity"
+	"github.com/retyc/retycfs-k8s-csi/internal/retycclient/retyctest"
 )
 
 // tenantSecrets are machineSecrets with a k8s.json enrolling them for the namespace of UID nsUID.
@@ -21,6 +22,18 @@ func tenantSecrets(key, nsUID string) map[string]string {
 	s[identity.K8sFile] = `{"mode":"tenant","namespace":"team-a","namespaceUID":"` + nsUID + `"}`
 
 	return s
+}
+
+// membersAdded returns the member additions received, as "<path> <email> <role>".
+func (f *fakeRetyc) membersAdded() []string {
+	f.t.Helper()
+	bodies, paths := f.bodies(retyctest.RouteAddMember)
+	out := make([]string, len(bodies))
+	for i, b := range bodies {
+		out[i] = fmt.Sprintf("%s %v %v", paths[i], b["user_email"], b["role"])
+	}
+
+	return out
 }
 
 // recorded drains the events of a fake recorder.
@@ -84,26 +97,27 @@ func TestCreateVolume_InitialMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.members.Wait()
-	calls := f.calls()
-	want := []string{
-		"default space user add --role admin -- dr-new alice@acme.fr",
-		"default space user add --role viewer -- dr-new bob@acme.fr",
+	if got, want := f.membersAdded(), []string{
+		"/dataroom/" + createdID + "/users alice@acme.fr admin", "/dataroom/" + createdID + "/users bob@acme.fr viewer",
+	}; strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("members added = %q, want %q (calls %q)", got, want, f.calls())
 	}
-	if len(calls) != 5 || strings.Join(calls[3:], "|") != strings.Join(want, "|") {
-		t.Fatalf("calls = %q", calls)
+	// Each addition rekeys the storage space for its members.
+	if _, members, rekeys, _ := f.srv.Space(createdID); len(members) != 2 || len(rekeys) != 2 {
+		t.Fatalf("members = %+v, rekeys = %d", members, len(rekeys))
 	}
 	if evs := recorded(s); len(evs) != 0 {
 		t.Fatalf("events = %q, want none", evs)
 	}
 
 	// A retry finding the space does not add them again, and says so.
-	f.set("ls.json", `{"items":[{"id":"dr-new","title":"pvc-1"}],"total":1,"page":1,"pages":1}`)
+	before := len(f.calls())
 	if _, err := s.CreateVolume(context.Background(), createRequest()); err != nil {
 		t.Fatal(err)
 	}
 	s.members.Wait()
-	if n := len(f.calls()); n != 6 {
-		t.Fatalf("calls after the retry = %q", f.calls())
+	if calls := f.calls(); len(calls) != before+1 || calls[before] != "default "+retyctest.RouteListSpaces {
+		t.Fatalf("calls after the retry = %q", calls[before:])
 	}
 	if evs := recorded(s); len(evs) != 1 || !strings.HasPrefix(evs[0], "Normal "+reasonInitialMembers+" ") ||
 		!strings.Contains(evs[0], "already exists") {
@@ -115,16 +129,16 @@ func TestCreateVolume_InitialMembers(t *testing.T) {
 // an admin added, the claim is warned.
 func TestCreateVolume_InitialMembersFailure(t *testing.T) {
 	f := newFakeRetyc(t)
-	f.set("member.err", `{"error":"adding user: API error 404: unknown user","kind":"not_found","status":404}`)
+	f.srv.Fail(retyctest.RouteAddMember, retyctest.Response{Status: 404, Detail: "unknown user"})
 	s := f.controller(claim(map[string]string{
 		AnnotationUID: "1000", AnnotationInitialMembers: "alice@acme.fr:admin",
 	}))
 	resp, err := s.CreateVolume(context.Background(), createRequest())
-	if err != nil || resp.GetVolume().GetVolumeId() != "dr-new" {
+	if err != nil || resp.GetVolume().GetVolumeId() != createdID {
 		t.Fatalf("CreateVolume = %v, %v; want the volume despite the member", resp, err)
 	}
 	s.members.Wait()
-	if n := strings.Count(strings.Join(f.calls(), "\n"), "user add"); n != 1 {
+	if n := len(f.membersAdded()); n != 1 {
 		t.Fatalf("calls = %q, want one try", f.calls())
 	}
 	evs := strings.Join(recorded(s), "\n")
@@ -150,7 +164,7 @@ func TestCreateVolume_InitialMembersInvalid(t *testing.T) {
 	_, err := s.CreateVolume(context.Background(), createRequest())
 	wantCode(t, err, codes.InvalidArgument)
 	if got := f.calls(); len(got) != 0 {
-		t.Fatalf("the CLI ran: %q", got)
+		t.Fatalf("the API was called: %q", got)
 	}
 }
 
@@ -159,21 +173,21 @@ func TestCreateVolume_TenantNamespace(t *testing.T) {
 	f := newFakeRetyc(t)
 	s := f.controller(claim(map[string]string{AnnotationUID: "1000"}))
 	req := createRequest()
-	req.Secrets = tenantSecrets("tenant", "uid-team-a")
+	req.Secrets = f.tenantSecrets("tenant", "uid-team-a")
 	if _, err := s.CreateVolume(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
 
 	f = newFakeRetyc(t)
 	s = f.controller(claim(map[string]string{AnnotationUID: "1000"}))
-	req.Secrets = tenantSecrets("tenant", "uid-of-a-former-team-a")
+	req.Secrets = f.tenantSecrets("tenant", "uid-of-a-former-team-a")
 	_, err := s.CreateVolume(context.Background(), req)
 	wantCode(t, err, codes.FailedPrecondition)
 	if !strings.Contains(err.Error(), "another namespace") {
 		t.Fatalf("error = %v", err)
 	}
 	if got := f.calls(); len(got) != 0 {
-		t.Fatalf("the CLI ran: %q", got)
+		t.Fatalf("the API was called: %q", got)
 	}
 }
 
@@ -192,7 +206,7 @@ func TestCreateVolume_PendingIdentity(t *testing.T) {
 		t.Fatalf("error = %v, want the fingerprint", err)
 	}
 	if got := f.calls(); len(got) != 0 {
-		t.Fatalf("the CLI ran: %q", got)
+		t.Fatalf("the API was called: %q", got)
 	}
 }
 
