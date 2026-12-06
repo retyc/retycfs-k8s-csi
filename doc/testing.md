@@ -6,6 +6,28 @@
 make lint test helm-lint
 ```
 
+The controller's calls to the Retyc API (`internal/retycclient`) are tested against a fake identity provider and API
+(`internal/retycclient/retyctest`): no network needed.
+
+## Against a real API, without a cluster
+
+`test/live` runs the controller's calls (enrollment, `auth status`, quota, create, list, update, add a member, delete) on a
+real Retyc API, from this host, as a machine account:
+
+```sh
+RETYC_LIVE_API=https://api.example.com \
+RETYC_LIVE_ORG=<UUID of a test organization> \
+RETYC_LIVE_DIR=<a private directory, kept between runs> \
+RETYC_LIVE_MEMBER=<an e-mail to add as viewer, optional> \
+go test -tags live -count=1 -v -timeout 20m \
+  -ldflags "-X github.com/retyc/retycfs-k8s-csi/internal/retycclient.CoreVersion=$(go list -m -f '{{.Version}}' github.com/retyc/retyc-cli/core)" \
+  ./test/live/
+```
+
+The first run enrolls a machine in `RETYC_LIVE_DIR` and waits for an administrator to approve it (Organization >
+Machines, compare the fingerprint the test logs); the next runs reuse it. The `-ldflags` give the API the Retyc
+library's version, which it checks (426 without it). Each run creates and deletes one storage space of 20 GiB.
+
 ## Test cluster
 
 k3s in Incus virtual machines, created by OpenTofu, against a real Retyc API: use a test organization. Requires Incus
@@ -88,12 +110,11 @@ retyc machine approve <enrollment-id> --fingerprint XXXX-... -y   # the dev org 
 The dev values set `image.pullPolicy: IfNotPresent`: the image imported by `make vm-load` is never pulled from a
 registry.
 
-The mount pods pull the development CLI (`ghcr.io/retyc/retyc-cli-dev:master`), which `make image-dev` also embeds. To
-test an unpublished CLI instead, build it in the CLI repository, build the driver on it without pulling, and import the
-CLI image into every node:
+The mount pods pull the development CLI (`ghcr.io/retyc/retyc-cli-dev:master`), set in the values; `make image-dev` builds
+the driver with `-tags dev` (it honours `RETYC_INSECURE`). To test an unpublished CLI in the mount pods, build its image
+in the CLI repository, import it into every node and point `mount.image` at it:
 
 ```sh
-make image-dev CLI_DEV_TAG=<tag> CLI_PULL=0
 docker save ghcr.io/retyc/retyc-cli-dev:<tag> | incus exec retycfs-csi -- k3s ctr images import -
 docker save ghcr.io/retyc/retyc-cli-dev:<tag> | incus exec retycfs-csi-agent -- k3s ctr images import -   # multi mode
 ```
