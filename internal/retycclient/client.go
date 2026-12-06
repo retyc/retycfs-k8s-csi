@@ -5,7 +5,7 @@
 // against the raw HTTP API. Every call passes --json; retyc-cli prints a stable typed JSON
 // payload on stdout on success and a JSON error object on stderr on failure (non-zero exit):
 // {"error": "...", "kind": "...", "status": 400, "detail": "..."}. The kind is what this package
-// branches on, never the text of the error. The driver needs retyc-cli v1.7.0-rc1 or later (the
+// branches on, never the text of the error. The driver needs retyc-cli v1.7.0 or later (the
 // `space` commands).
 package retycclient
 

@@ -172,7 +172,7 @@ The CLI's failures are told apart by the `kind` of the JSON error it prints on s
 carried in the message, and the driver never reads the text of an error. A machine refused is `FailedPrecondition` rather than `Unauthenticated`: in gRPC the
 latter says that the RPC's caller (the sidecar) is not authenticated, while here it is the identity of the secrets that
 the Retyc API refuses, and its reactivation (or a new machine) is what it waits for. The driver needs retyc-cli
-v1.7.0-rc1 or later (the `space` commands).
+v1.7.0 or later (the `space` commands).
 
 `ControllerExpandVolume` reads the storage space's reservation before `space set`: the API accepts the current value
 without effect, but refuses a smaller one, and a reservation already at or above the request (enlarged elsewhere, or
