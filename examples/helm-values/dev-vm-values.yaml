@@ -6,18 +6,14 @@ image:
 
 # The dev API (https://api.triplesfer.traefik.me) resolves to 127.0.0.1: the pods reach it through
 # the host (192.168.57.1), and accept its certificate with RETYC_INSECURE (a dev build only).
-# The retyc CLI exports its traces over OTLP as soon as an endpoint is set: to the Jaeger the
-# test VM provisions (vm/cloud-init-server.yaml, UI on http://192.168.57.10:8081).
+# The mount pods (`retyc fs mount`) export their traces over OTLP as soon as an endpoint is set: to
+# the Jaeger the test VM provisions (vm/cloud-init-server.yaml, UI on http://192.168.57.10:8081).
 controller:
   extraEnv:
     - name: RETYC_API_BASE_URL
       value: 'https://api.triplesfer.traefik.me'
     - name: RETYC_INSECURE
       value: 'true'
-    - name: OTEL_EXPORTER_OTLP_ENDPOINT
-      value: 'http://jaeger.jaeger.svc.cluster.local:4318'
-    - name: OTEL_SERVICE_NAME
-      value: 'retycfs-csi-controller'
   hostAliases:
     - ip: '192.168.57.1'
       hostnames: ['api.triplesfer.traefik.me', 'auth.triplesfer.traefik.me']
@@ -29,10 +25,6 @@ enroller:
       value: 'https://api.triplesfer.traefik.me'
     - name: RETYC_INSECURE
       value: 'true'
-    - name: OTEL_EXPORTER_OTLP_ENDPOINT
-      value: 'http://jaeger.jaeger.svc.cluster.local:4318'
-    - name: OTEL_SERVICE_NAME
-      value: 'retycfs-csi-enroller'
   hostAliases:
     - ip: '192.168.57.1'
       hostnames: ['api.triplesfer.traefik.me', 'auth.triplesfer.traefik.me']

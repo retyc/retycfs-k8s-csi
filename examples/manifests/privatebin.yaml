@@ -33,9 +33,9 @@ metadata:
     csi.retycfs.com/warmup: "true"
     # Keeps the warmed listings for 5 minutes instead of 1
     csi.retycfs.com/cache-ttl: "5m"
-    # Optional stuff
-    csi.retycfs.com/mount-memory-limit: "666Mi"
-    #csi.retycfs.com/initial-members: "john@doe.com:admin"
+    # Memory limit of the mount pod, and members to add to the storage space at creation
+    csi.retycfs.com/mount-memory-limit: "512Mi"
+    #csi.retycfs.com/initial-members: "alice@example.com:admin"
 
 spec:
   accessModes: [ReadWriteMany]
@@ -127,7 +127,8 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /srv/data
-              # Lets the pod see the volume again when the node plugin restarts (doc/architecture.md).
+              # Lets the pod see its volume again, without a restart, when its mount pod dies and is
+              # recreated (doc/architecture.md).
               mountPropagation: HostToContainer
             # The only other writable paths with a read-only root filesystem.
             - name: tmp

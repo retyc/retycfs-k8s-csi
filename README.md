@@ -26,16 +26,14 @@ can be expanded, and their versioning switched through a VolumeAttributesClass.
 - a namespace for the driver that allows privileged pods (Pod Security `privileged`): `retycfs-system`, created below;
 - a Retyc organization, its UUID, and an administrator of it who approves the driver's machine account. The driver
   holds no token and no passphrase: it enrolls a [machine account](doc/configuration.md#identities).
-- for a custom `mount.image.tag`: retyc-cli v1.7.0 or later (machine accounts, `retyc machine
-  enroll`; `retyc space` commands). The chart's defaults already use it.
+- for a custom `mount.image.tag`: the same retyc-cli release as the `retyc-cli/core` library the driver links (v1.7.1,
+  see `go.mod`; `make helm-lint` checks it). The chart's defaults already use it.
 
 ## How to deploy RetycFS CSI driver to your cluster
 
 ### With Helm
 
-Follow the instructions from the helm chart [README](charts/retycfs-csi/README.md).
-
-The tl;dr is
+Follow the instructions from the Helm chart [README](charts/retycfs-csi/README.md). In short:
 
 ```console
 $ kubectl create namespace retycfs-system
@@ -73,8 +71,10 @@ $ kubectl create -f https://raw.githubusercontent.com/retyc/retycfs-k8s-csi/mast
 $ kubectl logs -f retycfs-reader
 ```
 
-The reader prints the lines the writer appends. Check `retyc space ls`, or the Retyc web app: the storage space is
-there, named after the volume. The volume's mount pod runs next to the driver:
+The reader prints the lines the writer appends. The storage space, named after the volume, belongs to the driver's
+machine account: it has no `initial-members` here, so nobody sees it in `retyc space ls` or in the Retyc web app
+(see [Storage space lifecycle](doc/configuration.md#storage-space-lifecycle-and-ownership-transfer)). The volume's mount
+pod runs next to the driver:
 
 ```console
 $ kubectl -n retycfs-system get pods -l app.kubernetes.io/name=retycfs-mount

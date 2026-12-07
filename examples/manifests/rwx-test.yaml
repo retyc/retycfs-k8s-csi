@@ -30,7 +30,8 @@ spec:
       volumeMounts:
         - name: data
           mountPath: /data
-          # Lets the pod see the volume again when the node plugin restarts (doc/architecture.md).
+          # Lets the pod see its volume again, without a restart, when its mount pod dies and is
+          # recreated (doc/architecture.md).
           mountPropagation: HostToContainer
   volumes:
     - name: data
@@ -51,7 +52,8 @@ spec:
       volumeMounts:
         - name: data
           mountPath: /data
-          # Lets the pod see the volume again when the node plugin restarts (doc/architecture.md).
+          # Lets the pod see its volume again, without a restart, when its mount pod dies and is
+          # recreated (doc/architecture.md).
           mountPropagation: HostToContainer
   volumes:
     - name: data

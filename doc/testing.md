@@ -153,8 +153,8 @@ Each scenario works in its own namespace (`e2e-<test>-<n>`), with claims of `ret
 10 s), and writes a dataset derived from a seed (about 300 files, ~70 MiB: names, sizes and contents follow from it),
 which it checks file by file (SHA-256) through the other node (through the same one in single mode). Once it is over, whether it passed or not, it deletes its
 namespace and checks that the driver left nothing behind: no PV, mount pod or mount Secret, no FUSE mount, staging
-directory or spool file on the nodes, no storage space in Retyc (listed by the controller's `retyc`, with the
-cluster-wide identity, which must have listed it while the claim existed); and that every driver pod is ready, none
+directory or spool file on the nodes, no storage space in Retyc (listed by `retyc space ls` in a pod of the retyc-cli image
+the test starts, with the cluster-wide identity's files, which must have listed it while the claim existed); and that every driver pod is ready, none
 restarted, replaced or gone unless the scenario meant it. The preflight also starts Redis again if a run interrupted
 during `TestRedisOutage` left it scaled to 0 (Ctrl-C restores it at once).
 

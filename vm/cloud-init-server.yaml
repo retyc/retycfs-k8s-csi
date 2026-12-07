@@ -60,8 +60,9 @@ write_files:
       curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4 | bash
       helm version --short
 
-      # Jaeger all-in-one (in-memory storage, the chart's default) collecting the retyc CLI's
-      # traces (OTEL_* in examples/helm-values/*-vm-values.yaml), its UI on port 8081.
+      # Jaeger all-in-one (in-memory storage, the chart's default) collecting the traces of the
+      # mount pods, `retyc fs mount` (OTEL_* in mount.extraEnv of examples/helm-values/*-vm-values.yaml),
+      # its UI on port 8081.
       helm repo add jaegertracing https://jaegertracing.github.io/helm-charts >/dev/null
       helm repo update jaegertracing >/dev/null
       helm upgrade --install jaeger jaegertracing/jaeger --version 4.14.1 \
