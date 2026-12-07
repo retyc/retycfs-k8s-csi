@@ -3,14 +3,18 @@ package driver
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
+
+	"github.com/retyc/retyc-cli/core/api"
 
 	"github.com/retyc/retycfs-k8s-csi/internal/identity"
 	"github.com/retyc/retycfs-k8s-csi/internal/retycclient/retyctest"
@@ -120,8 +124,182 @@ func TestCreateVolume_InitialMembers(t *testing.T) {
 		t.Fatalf("calls after the retry = %q", calls[before:])
 	}
 	if evs := recorded(s); len(evs) != 1 || !strings.HasPrefix(evs[0], "Normal "+reasonInitialMembers+" ") ||
-		!strings.Contains(evs[0], "already exists") {
+		!strings.Contains(evs[0], "already exists") || !strings.Contains(evs[0], "were added") {
 		t.Fatalf("events = %q", evs)
+	}
+}
+
+// spaceMembers returns the members of storage space id in the fake, as "<email> <role>".
+func (f *fakeRetyc) spaceMembers(id string) []string {
+	f.t.Helper()
+	_, members, _, ok := f.srv.Space(id)
+	if !ok {
+		f.t.Fatalf("no storage space %s", id)
+	}
+	out := make([]string, len(members))
+	for i, m := range members {
+		out[i] = m.Email + " " + m.Role
+	}
+
+	return out
+}
+
+// A retry reusing a space whose members this controller did not add (the response of its creation
+// was lost, or the controller restarted) adds the missing ones only: e-mail addresses compared
+// without case, the roles of those already there kept.
+func TestCreateVolume_InitialMembersOfAReusedSpace(t *testing.T) {
+	annotations := map[string]string{
+		AnnotationUID: "1000", AnnotationInitialMembers: "alice@acme.fr:admin,bob@acme.fr:editor,carol@acme.fr",
+	}
+
+	// The creation succeeded on the Retyc side, its response lost; alice and carol are there.
+	f := newFakeRetyc(t)
+	f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1"})
+	f.srv.AddMember(t, "dr-1", "Alice@ACME.fr", "admin")
+	f.srv.AddMember(t, "dr-1", "carol@acme.fr", "editor")
+	s := f.controller(claim(annotations))
+	resp, err := s.CreateVolume(context.Background(), createRequest())
+	if err != nil || resp.GetVolume().GetVolumeId() != "dr-1" {
+		t.Fatalf("CreateVolume = %v, %v", resp, err)
+	}
+	s.members.Wait()
+	if got, want := f.membersAdded(), []string{"/dataroom/dr-1/users bob@acme.fr editor"}; strings.Join(got, "|") !=
+		strings.Join(want, "|") {
+		t.Fatalf("members added = %q, want %q", got, want)
+	}
+	if got := f.spaceMembers("dr-1"); strings.Join(got, "|") !=
+		"Alice@ACME.fr admin|carol@acme.fr editor|bob@acme.fr editor" {
+		t.Fatalf("members = %q", got)
+	}
+	evs := recorded(s)
+	if len(evs) != 1 || !strings.HasPrefix(evs[0], "Normal "+reasonInitialMembers+" ") ||
+		!strings.Contains(evs[0], "already there: alice@acme.fr, carol@acme.fr") ||
+		!strings.Contains(evs[0], "carol@acme.fr is editor, not viewer") ||
+		!strings.Contains(evs[0], "adding the missing ones: bob@acme.fr") {
+		t.Fatalf("events = %q", evs)
+	}
+
+	// Another retry finds them added.
+	if _, err := s.CreateVolume(context.Background(), createRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if evs := recorded(s); len(evs) != 1 || !strings.Contains(evs[0], "were added") || len(f.membersAdded()) != 1 {
+		t.Fatalf("events = %q, members added = %q", evs, f.membersAdded())
+	}
+
+	// All there, no admin among them: nothing added, and the claim is told both.
+	f = newFakeRetyc(t)
+	f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1"})
+	f.srv.AddMember(t, "dr-1", "alice@acme.fr", "viewer")
+	s = f.controller(claim(map[string]string{AnnotationUID: "1000", AnnotationInitialMembers: "alice@acme.fr:admin"}))
+	if _, err := s.CreateVolume(context.Background(), createRequest()); err != nil {
+		t.Fatal(err)
+	}
+	evs = recorded(s)
+	if len(f.membersAdded()) != 0 || len(evs) != 2 || !strings.Contains(evs[0], "none missing") ||
+		!strings.Contains(evs[0], "alice@acme.fr is viewer, not admin") ||
+		!strings.HasPrefix(evs[1], "Warning "+reasonNoAdmin+" ") {
+		t.Fatalf("members added = %q, events = %q", f.membersAdded(), evs)
+	}
+}
+
+// A controller restarted while adding the members of the space it created: the retry of the new
+// process adds those the first one did not.
+func TestCreateVolume_InitialMembersAfterARestart(t *testing.T) {
+	annotations := map[string]string{
+		AnnotationUID: "1000", AnnotationInitialMembers: "alice@acme.fr:admin,bob@acme.fr:editor",
+	}
+	f := newFakeRetyc(t)
+	f.srv.FailOnce(retyctest.RouteAddMember, retyctest.Response{Status: 503, Detail: "stopping"})
+	first := f.controller(claim(annotations))
+	if _, err := first.CreateVolume(context.Background(), createRequest()); err != nil {
+		t.Fatal(err)
+	}
+	first.Wait()
+
+	s := f.controller(claim(annotations))
+	if _, err := s.CreateVolume(context.Background(), createRequest()); err != nil {
+		t.Fatal(err)
+	}
+	s.members.Wait()
+	if got := f.spaceMembers(createdID); strings.Join(got, "|") != "bob@acme.fr editor|alice@acme.fr admin" {
+		t.Fatalf("members = %q (added %q)", got, f.membersAdded())
+	}
+}
+
+// Members that cannot be listed are not added blindly: the claim is warned to check them, and a
+// later retry lists them again.
+func TestCreateVolume_InitialMembersNotListed(t *testing.T) {
+	f := newFakeRetyc(t)
+	f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1"})
+	f.srv.Fail(retyctest.RouteListMembers, retyctest.Response{Status: 503, Detail: "unavailable"})
+	s := f.controller(claim(map[string]string{AnnotationUID: "1000", AnnotationInitialMembers: "alice@acme.fr:admin"}))
+	if _, err := s.CreateVolume(context.Background(), createRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if evs := recorded(s); len(evs) != 1 || !strings.HasPrefix(evs[0], "Warning "+reasonInitialMembers+" ") ||
+		!strings.Contains(evs[0], "could not list") || !strings.Contains(evs[0], "retyc space user add") {
+		t.Fatalf("events = %q", evs)
+	}
+	if added := f.membersAdded(); len(added) != 0 {
+		t.Fatalf("members added = %q", added)
+	}
+
+	f.srv.Clear(retyctest.RouteListMembers)
+	if _, err := s.CreateVolume(context.Background(), createRequest()); err != nil {
+		t.Fatal(err)
+	}
+	s.members.Wait()
+	if added := f.membersAdded(); len(added) != 1 {
+		t.Fatalf("members added = %q, want alice once", added)
+	}
+}
+
+// A retry while an earlier attempt still adds the members adds nothing twice, whether that attempt
+// created the space or reconciles it.
+func TestCreateVolume_InitialMembersInProgress(t *testing.T) {
+	annotations := map[string]string{AnnotationUID: "1000", AnnotationInitialMembers: "alice@acme.fr:admin"}
+	for _, reused := range []bool{false, true} {
+		f := newFakeRetyc(t)
+		if reused {
+			f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1"})
+		}
+		f.srv.Delay(retyctest.RouteAddMember, 300*time.Millisecond)
+		s := f.controller(claim(annotations))
+		for range 2 {
+			if _, err := s.CreateVolume(context.Background(), createRequest()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		evs := recorded(s)
+		if !slices.ContainsFunc(evs, func(ev string) bool {
+			return strings.HasPrefix(ev, "Normal "+reasonInitialMembers+" ") && strings.Contains(ev, "being added")
+		}) {
+			t.Fatalf("reused %v: events = %q", reused, evs)
+		}
+		if added := f.membersAdded(); len(added) != 1 {
+			t.Fatalf("reused %v: members added = %q, want one", reused, added)
+		}
+	}
+}
+
+// A space of that title that the identity does not own was not created by it: its members are
+// left alone, and the claim is warned.
+func TestCreateVolume_InitialMembersOfASpaceNotOwned(t *testing.T) {
+	f := newFakeRetyc(t)
+	f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1", Role: "admin"})
+	s := f.controller(claim(map[string]string{AnnotationUID: "1000", AnnotationInitialMembers: "alice@acme.fr:admin"}))
+	if _, err := s.CreateVolume(context.Background(), createRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if evs := recorded(s); len(evs) != 1 || !strings.HasPrefix(evs[0], "Warning "+reasonInitialMembers+" ") ||
+		!strings.Contains(evs[0], "not its owner") {
+		t.Fatalf("events = %q", evs)
+	}
+	for _, c := range f.calls() {
+		if strings.HasSuffix(c, retyctest.RouteListMembers) || strings.HasSuffix(c, retyctest.RouteAddMember) {
+			t.Fatalf("calls = %q", f.calls())
+		}
 	}
 }
 

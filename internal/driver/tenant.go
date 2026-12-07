@@ -236,12 +236,13 @@ const nodeStageSecretParam = "csi.storage.k8s.io/node-stage-secret-name" //nolin
 // without nodeStageSecretRef, which kubelet stages without secrets. A dynamically provisioned PV of
 // such a class always has the reference.
 //
-// NodeStageVolume carries neither the PV name nor its class, so the PV is found from the claim's
-// spec.volumeName when the volume context names a claim, else by listing the PVs of the driver
-// for the volume handle; every PV of the handle is checked, so a global PV written on the same
-// space cannot let a tenant one through. No PV at all refuses: kubelet only stages a volume
-// that has one. A class not found does not refuse: a class deleted since gives nothing to check.
-// An API error is Unavailable: kubelet retries.
+// NodeStageVolume carries neither the PV name nor its class, and knowing the claim's PV
+// (spec.volumeName) is not enough: every PV of the volume handle is checked, so that a global PV
+// written on the same space cannot let a tenant one through. The PVs are therefore always listed,
+// whole, and those of the driver for the handle kept (see findPVs): the API has no selector on the
+// handle. No PV at all refuses: kubelet only stages a volume that has one. A class not found does
+// not refuse: a class deleted since gives nothing to check. An API error is Unavailable: kubelet
+// retries.
 func (s *NodeServer) checkDefaultIdentity(
 	ctx context.Context, volumeID string, claim *corev1.PersistentVolumeClaim,
 ) error {
@@ -298,30 +299,40 @@ func (s *NodeServer) checkPVIdentity(ctx context.Context, volumeID string, pv *c
 	return nil
 }
 
+// pvListPageSize bounds each page of the PV listing of findPVs, so that a cluster with many PVs is
+// not read in one response, held whole in the API server's and the node plugin's memory.
+const pvListPageSize = 500
+
 // findPVs returns the PVs of the driver with the volume handle: the claim's own PV first, then
-// every other one. More than one is a misconfiguration, but each must pass the check.
+// every other one. More than one is a misconfiguration, but each must pass the check. Every PV of
+// the cluster is listed, page by page.
 func (s *NodeServer) findPVs(
 	ctx context.Context, volumeID string, claim *corev1.PersistentVolumeClaim,
 ) ([]*corev1.PersistentVolume, error) {
 	ours := func(pv *corev1.PersistentVolume) bool {
 		return pv.Spec.CSI != nil && pv.Spec.CSI.Driver == DriverName && pv.Spec.CSI.VolumeHandle == volumeID
 	}
-	list, err := s.Kube.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, err
-	}
 	var found []*corev1.PersistentVolume
-	for i := range list.Items {
-		pv := &list.Items[i]
-		if !ours(pv) {
-			continue
+	opts := metav1.ListOptions{Limit: pvListPageSize}
+	for {
+		list, err := s.Kube.CoreV1().PersistentVolumes().List(ctx, opts)
+		if err != nil {
+			return nil, err
 		}
-		if claim != nil && pv.Name == claim.Spec.VolumeName {
-			found = append([]*corev1.PersistentVolume{pv}, found...)
-		} else {
-			found = append(found, pv)
+		for i := range list.Items {
+			pv := &list.Items[i]
+			if !ours(pv) {
+				continue
+			}
+			if claim != nil && pv.Name == claim.Spec.VolumeName {
+				found = append([]*corev1.PersistentVolume{pv}, found...)
+			} else {
+				found = append(found, pv)
+			}
 		}
+		if list.Continue == "" {
+			return found, nil
+		}
+		opts.Continue = list.Continue
 	}
-
-	return found, nil
 }
