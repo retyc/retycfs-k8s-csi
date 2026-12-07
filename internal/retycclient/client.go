@@ -4,8 +4,9 @@
 // rekeys), which lives there and is not something to reimplement against the raw HTTP API.
 //
 // A Client serves several machine identities in one process. Each identity gets its own session
-// (keys parsed in memory, token source, API client), never shared with another; nothing of a key
-// is ever written to disk nor logged. Errors are classified by the library's errkind, the
+// (keys parsed in memory, token source, API client), never shared with another; nothing of its keys
+// is written to disk nor logged. Only Enroll writes keys, into the directory its caller gives
+// (EnrollParams.Dir), as `retyc machine enroll` does. Errors are classified by the library's errkind, the
 // classification retyc-cli prints with --json: the Is* predicates branch on the kind, never on the
 // text of the error.
 package retycclient
@@ -45,9 +46,10 @@ type Options struct {
 	Timeout time.Duration
 	// Transport replaces the library's base transport (tests); nil keeps it.
 	Transport http.RoundTripper
-	// MaxIdentities bounds the sessions kept, one per identity; zero means 256.
-	MaxIdentities int
 }
+
+// maxSessions bounds the sessions kept, one per identity.
+const maxSessions = 256
 
 // Client calls the Retyc API as one machine identity (see WithIdentity), or without one (Enroll).
 type Client struct {
@@ -69,14 +71,11 @@ func New(opts Options) (*Client, error) {
 	if opts.RetryMaxAttempts <= 0 {
 		opts.RetryMaxAttempts = config.DefaultRetryMaxAttempts
 	}
-	if opts.MaxIdentities <= 0 {
-		opts.MaxIdentities = 256
-	}
 	if err := initTLSRoots(); err != nil {
 		return nil, err
 	}
 
-	return &Client{opts: opts, base: baseTransport(opts), sessions: &sessions{max: opts.MaxIdentities}}, nil
+	return &Client{opts: opts, base: baseTransport(opts), sessions: &sessions{max: maxSessions}}, nil
 }
 
 var (
@@ -208,9 +207,7 @@ func (c *Client) UpdateSpace(ctx context.Context, id string, capacity *int64, ve
 
 // SpaceDeleteResult is the storage space deleted.
 type SpaceDeleteResult struct {
-	SpaceID      string
-	URI          string
-	DeletedCount int
+	SpaceID string
 }
 
 // DeleteSpace deletes the whole storage space identified by id.
@@ -225,7 +222,7 @@ func (c *Client) DeleteSpace(ctx context.Context, id string) (*SpaceDeleteResult
 		return nil, err
 	}
 
-	return &SpaceDeleteResult{SpaceID: id, URI: "retyc://" + id, DeletedCount: 1}, nil
+	return &SpaceDeleteResult{SpaceID: id}, nil
 }
 
 // Space is a storage space (only the fields this driver needs).
@@ -238,6 +235,9 @@ type Space struct {
 	StorageCapacity *int64
 	// VersioningEnabled is nil when the API predates the setting (versioning on).
 	VersioningEnabled *bool
+	// Role is the identity's role in the storage space: RoleOwner for the spaces it created (or was
+	// given). Empty when the API predates the field.
+	Role string
 }
 
 // SpaceList is the result of ListSpaces.
@@ -257,7 +257,7 @@ func (c *Client) ListSpaces(ctx context.Context) (*SpaceList, error) {
 		for _, d := range result.Items {
 			list.Items = append(list.Items, Space{
 				ID: d.ID, Title: d.Title, CreatedAt: d.CreatedAt,
-				StorageCapacity: d.StorageCapacity, VersioningEnabled: d.VersioningEnabled,
+				StorageCapacity: d.StorageCapacity, VersioningEnabled: d.VersioningEnabled, Role: d.Role,
 			})
 		}
 
@@ -271,11 +271,9 @@ func (c *Client) ListSpaces(ctx context.Context) (*SpaceList, error) {
 }
 
 // UserQuota is the identity's quota, whose field names follow the API (count_dataroom: the storage
-// spaces). Nil MaxCountDataroom/MaxCountShare means unlimited. There is no per-space size cap in
-// the API — only these account-wide totals.
+// spaces). Nil MaxCountDataroom means unlimited. There is no per-space size cap in the API — only
+// these account-wide totals.
 type UserQuota struct {
-	CountShare       int
-	MaxCountShare    *int
 	CountDataroom    int
 	MaxCountDataroom *int
 	UsedStorage      int64
@@ -297,9 +295,8 @@ func (c *Client) Quota(ctx context.Context) (*UserQuota, error) {
 	}
 
 	return &UserQuota{
-		CountShare: q.CountShare, MaxCountShare: q.MaxCountShare, CountDataroom: q.CountDataroom,
-		MaxCountDataroom: q.MaxCountDataroom, UsedStorage: q.UsedStorage, MaxStorage: q.MaxStorage,
-		IsUploadReadOnly: q.IsUploadReadOnly,
+		CountDataroom: q.CountDataroom, MaxCountDataroom: q.MaxCountDataroom, UsedStorage: q.UsedStorage,
+		MaxStorage: q.MaxStorage, IsUploadReadOnly: q.IsUploadReadOnly,
 	}, nil
 }
 
@@ -332,12 +329,46 @@ func (c *Client) AuthStatusCheck(ctx context.Context) error {
 	})
 }
 
-// Roles of a storage space member.
+// Roles of a storage space member: RoleViewer is the read-only one (the live tests add one),
+// RoleOwner that of the account the storage space belongs to.
 const (
 	RoleViewer = "viewer"
-	RoleEditor = "editor"
-	RoleAdmin  = "admin"
+	RoleOwner  = "owner"
 )
+
+// Member is a member of a storage space (only the fields this driver needs).
+type Member struct {
+	Email string
+	// Role is RoleOwner, admin, editor, contributor or viewer.
+	Role string
+}
+
+// ListMembers returns the members of storage space id, its owner included (the identity, for the
+// spaces it created). The API's answer is the accounts holding a key of the space: it tells nothing
+// of an invitation that would be pending.
+func (c *Client) ListMembers(ctx context.Context, spaceID string) ([]Member, error) {
+	if err := checkSpaceID("space user ls", spaceID); err != nil {
+		return nil, err
+	}
+	var members []Member
+	err := c.call(ctx, "space user ls", func(ctx context.Context, s *session) error {
+		users, err := s.api.GetDataroomUsers(ctx, spaceID)
+		if err != nil {
+			return err
+		}
+		members = make([]Member, 0, len(users))
+		for _, u := range users {
+			members = append(members, Member{Email: u.UserEmail, Role: u.Role})
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return members, nil
+}
 
 // AddMember adds email to storage space id with role, and rekeys the space for it.
 func (c *Client) AddMember(ctx context.Context, spaceID, email, role string) error {
@@ -352,10 +383,9 @@ func (c *Client) AddMember(ctx context.Context, spaceID, email, role string) err
 
 // Events of an enrollment.
 const (
-	EnrollPending  = service.EnrollPending
-	EnrollApproved = service.EnrollApproved
-	EnrollDenied   = service.EnrollDenied
-	EnrollExpired  = service.EnrollExpired
+	EnrollPending = service.EnrollPending
+	EnrollDenied  = service.EnrollDenied
+	EnrollExpired = service.EnrollExpired
 )
 
 // EnrollEvent is one step of an enrollment. Only Event is always set: the other fields belong to

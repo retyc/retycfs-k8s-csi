@@ -21,9 +21,9 @@ func TestFromSecrets(t *testing.T) {
 	if c, err := FromSecrets(nil); c != nil || err != nil {
 		t.Fatalf("empty secrets must mean default identity, got %+v, %v", c, err)
 	}
-	if _, err := FromSecrets(map[string]string{"RETYC_TOKEN": "t", "RETYC_KEY_PASSPHRASE": "p"}); err == nil ||
-		!strings.Contains(err.Error(), "no longer supported") {
-		t.Fatalf("a token secret must be refused with an explanation: %v", err)
+	if _, err := FromSecrets(map[string]string{"token": "t"}); err == nil ||
+		!strings.Contains(err.Error(), "machine account") || strings.Contains(err.Error(), "RETYC_TOKEN") {
+		t.Fatalf("a Secret without identity files must be refused with an explanation: %v", err)
 	}
 	c, err := FromSecrets(map[string]string{ClientKeyFile: "k", AgeKeyFile: "a", "extra": "ignored"})
 	if err != nil || string(c.Files[ClientKeyFile]) != "k" || len(c.Files) != 2 {
@@ -36,8 +36,13 @@ func TestFromDir(t *testing.T) {
 	if c, err := FromDir(dir); c != nil || err != nil {
 		t.Fatalf("a missing directory is no identity: %+v, %v", c, err)
 	}
-	if err := complete().Materialize(dir); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
+	}
+	for name, v := range complete().Files {
+		if err := os.WriteFile(filepath.Join(dir, name), v, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	c, err := FromDir(dir)
 	if err != nil || c.Complete() != nil || c.Key() != complete().Key() {
@@ -101,36 +106,6 @@ func TestKey(t *testing.T) {
 	}
 }
 
-func TestMaterialize(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "id")
-	c := complete()
-	c.Files[K8sFile] = []byte(`{"mode":"cluster"}`)
-	if err := c.Materialize(dir); err != nil {
-		t.Fatal(err)
-	}
-	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o700 {
-		t.Fatalf("dir: %v, %v", st, err)
-	}
-	for _, name := range []string{ClientKeyFile, AgeKeyFile, MachineFile} {
-		st, err := os.Stat(filepath.Join(dir, name))
-		if err != nil || st.Mode().Perm() != 0o600 {
-			t.Errorf("%s: %v, %v", name, st, err)
-		}
-	}
-	for _, name := range []string{EnrollmentFile, K8sFile} {
-		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
-			t.Errorf("%s is not read by the CLI and must not be written: %v", name, err)
-		}
-	}
-	open := t.TempDir()
-	if err := os.Chmod(open, 0o755); err != nil { //nolint:gosec // G302: the open directory under test
-		t.Fatal(err)
-	}
-	if err := c.Materialize(open); err == nil {
-		t.Fatal("a directory others can read must be refused")
-	}
-}
-
 func TestCheckNamespace(t *testing.T) {
 	c := complete()
 	if err := c.CheckNamespace("team-a", "uid-a"); err != nil {
@@ -155,6 +130,21 @@ func TestCheckNamespace(t *testing.T) {
 		if err := c.CheckNamespace("team-a", "uid-a"); err == nil || errors.Is(err, ErrNamespaceMismatch) {
 			t.Errorf("k8s.json %s: %v, want a malformed-record error", raw, err)
 		}
+	}
+}
+
+// A Secret without any identity file yields a nil identity, which has no k8s.json and no namespace
+// to check, rather than a panic.
+func TestNilCredentialsK8s(t *testing.T) {
+	c := FromData(map[string][]byte{"other": []byte("x")})
+	if c != nil {
+		t.Fatalf("FromData = %+v, want nil", c)
+	}
+	if info, err := c.K8s(); info != nil || err != nil {
+		t.Fatalf("K8s of nil = %+v, %v", info, err)
+	}
+	if err := c.CheckNamespace("team-a", "uid-a"); err != nil {
+		t.Fatalf("CheckNamespace of nil: %v", err)
 	}
 }
 

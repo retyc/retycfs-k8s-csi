@@ -432,6 +432,23 @@ func (s *Server) AddSpace(t testing.TB, clientID string, d api.Dataroom) api.Dat
 	return d
 }
 
+// AddMember adds email as role to storage space id, as POST /dataroom/{id}/users does (a second
+// addition of the same address adds it twice, as there), without a rekey.
+func (s *Server) AddMember(t testing.TB, id, email, role string) {
+	t.Helper()
+	key, err := crypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sp, ok := s.spaces[id]
+	if !ok {
+		t.Fatalf("no storage space %s", id)
+	}
+	sp.members = append(sp.members, Member{Email: email, Role: role, Key: key})
+}
+
 // Space returns the storage space id as stored, its members and the rekeys pushed.
 func (s *Server) Space(id string) (d api.Dataroom, members []Member, rekeys []string, ok bool) {
 	s.mu.Lock()

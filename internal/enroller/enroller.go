@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -38,29 +39,33 @@ const AnnotationRetry = "csi.retycfs.com/retry"
 // Defaults of the Enroller's tunables.
 const (
 	DefaultMaxAttempts = 4
-	// DefaultMaxEnrollments bounds the enrollments under way at once. Each one keeps a `retyc
-	// machine enroll` process alive for as long as its request waits for an administrator (up to
-	// 15 minutes, DefaultMaxAttempts times): without a bound, enough RetycIdentities awaiting
-	// approval at once take the enroller past its memory limit, and it restarts into the same
-	// state. About 30 MiB a process, for the chart's limit of 256 MiB.
+	// DefaultMaxEnrollments bounds the enrollments under way at once. Each one is a goroutine that
+	// polls the Retyc API for its request for as long as the request waits for an administrator (up
+	// to 15 minutes, DefaultMaxAttempts times): the bound caps the enrollment requests awaiting
+	// approval that the enroller polls the API for, whatever the number of RetycIdentities created
+	// at once.
 	DefaultMaxEnrollments = 6
 	DefaultAuthInterval   = 5 * time.Minute
-	// DefaultRefusedAuthInterval is how often a refused machine is checked again: enabled again in
-	// Retyc, it is seen Active within that delay, and the node plugins try its volumes again.
-	DefaultRefusedAuthInterval = 30 * time.Second
-	DefaultSweepInterval       = time.Hour
-	DefaultRetryDelay          = time.Minute
-	DefaultClusterName         = "kubernetes"
+	// DefaultRefusedAuthInterval is the delay before a machine found refused is checked again:
+	// enabled again in Retyc, it is seen Active within that delay, and the node plugins try its
+	// volumes again. It doubles at each refusal in a row, up to DefaultMaxRefusedAuthInterval: a
+	// machine deleted in Retyc, or left disabled, is not asked about every 30 s forever.
+	DefaultRefusedAuthInterval    = 30 * time.Second
+	DefaultMaxRefusedAuthInterval = DefaultAuthInterval
+	DefaultSweepInterval          = time.Hour
+	DefaultRetryDelay             = time.Minute
+	DefaultClusterName            = "kubernetes"
 	// maxNameLength is Retyc's bound on a machine's display name and cluster UID.
 	maxNameLength = 63
 )
 
-// Enrollment runs `retyc machine enroll` (retycclient.Client.Enroll).
+// Enrollment enrolls a machine account, as `retyc machine enroll` does (retycclient.Client.Enroll).
 type Enrollment interface {
 	Enroll(ctx context.Context, p retycclient.EnrollParams, emit func(retycclient.EnrollEvent)) error
 }
 
-// AuthChecker runs `retyc auth status` as an identity: nil when Retyc accepts it, an error wrapping
+// AuthChecker checks an identity with Retyc, as `retyc auth status` does
+// (retycclient.Client.AuthStatusCheck): nil when Retyc accepts it, an error wrapping
 // retycclient.ErrMachineRefused when the machine is disabled or deleted.
 type AuthChecker func(ctx context.Context, creds *identity.Credentials) error
 
@@ -83,19 +88,24 @@ type Enroller struct {
 	TempDir string
 
 	MaxAttempts int
-	// MaxEnrollments is how many enrollments run at once (DefaultMaxEnrollments when zero); the
-	// others wait for one to end, their RetycIdentity Pending.
+	// MaxEnrollments is how many enrollments run at once (DefaultMaxEnrollments when zero; main
+	// refuses a flag below 1); the others wait for one to end, their RetycIdentity Pending.
 	MaxEnrollments int
 	AuthInterval   time.Duration
-	// RefusedAuthInterval replaces AuthInterval while the machine is refused.
-	RefusedAuthInterval time.Duration
-	SweepInterval       time.Duration
-	RetryDelay          time.Duration
-	Now                 func() time.Time
+	// RefusedAuthInterval replaces AuthInterval once the machine is found refused, doubled at each
+	// refusal in a row up to MaxRefusedAuthInterval.
+	RefusedAuthInterval    time.Duration
+	MaxRefusedAuthInterval time.Duration
+	SweepInterval          time.Duration
+	RetryDelay             time.Duration
+	Now                    func() time.Time
 
 	mu       sync.Mutex
 	workers  map[string]*worker
 	lastAuth map[types.UID]time.Time
+	// refusals are the identities whose last checks found the machine refused, for the backoff of
+	// their next check (see refusedWait).
+	refusals map[types.UID]refusal
 	// authDue are the identities a mount pod found refused (exit 77): their next auth check is due
 	// after RefusedAuthInterval, not AuthInterval (see recheck).
 	authDue map[types.UID]bool
@@ -172,6 +182,14 @@ func (e *Enroller) refusedAuthInterval() time.Duration {
 	return DefaultRefusedAuthInterval
 }
 
+func (e *Enroller) maxRefusedAuthInterval() time.Duration {
+	if e.MaxRefusedAuthInterval > 0 {
+		return e.MaxRefusedAuthInterval
+	}
+
+	return DefaultMaxRefusedAuthInterval
+}
+
 func (e *Enroller) retryDelay() time.Duration {
 	if e.RetryDelay > 0 {
 		return e.RetryDelay
@@ -201,14 +219,10 @@ type pass struct {
 	st  Status
 }
 
-// reconcile runs one pass on the RetycIdentity namespace/name. w is the worker running it (nil in
-// tests): an enrollment under way registers its cancel function there.
+// reconcile runs one pass on the RetycIdentity namespace/name, named ObjectName (event ignores the
+// others). w is the worker running it (nil in tests): an enrollment under way registers its cancel
+// function there.
 func (e *Enroller) reconcile(ctx context.Context, w *worker, namespace, name string) result {
-	if name != ObjectName {
-		klog.Warningf("enroller: RetycIdentity %s/%s ignored: only one named %q is acted on", namespace, name, ObjectName)
-
-		return result{gone: true}
-	}
 	obj, err := e.resource(namespace).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		// The cluster-wide identity deleted: created again (its informer event starts the pass), its
@@ -247,6 +261,11 @@ func (e *Enroller) reconcile(ctx context.Context, w *worker, namespace, name str
 	}
 	p.st = *ri.Status.DeepCopy()
 	res := p.sync(ctx, w)
+	if ctx.Err() != nil {
+		// The enroller stopping (an enrollment interrupted): the status cannot be written any more,
+		// and the next process's pass writes it.
+		return result{}
+	}
 	if err := p.writeStatus(ctx); err != nil {
 		klog.Errorf("enroller: writing the status of %s/%s: %v", namespace, name, err)
 		if res.after == 0 && !res.again {
@@ -330,8 +349,8 @@ func (p *pass) sync(ctx context.Context, w *worker) result {
 	}
 	if secret != nil && len(secret.Data[identity.MachineFile]) > 0 {
 		p.approved(ctx, secret)
-		// Checked again soon while refused (an administrator may enable it again at any time), or
-		// when a mount pod found it refused and the last check was too recent.
+		// The next check is scheduled from the last one: AuthInterval, sooner while refused (an
+		// administrator may enable it again at any time) or when a mount pod found it refused.
 		if wait, ok := e.nextAuth(ri.UID, st); ok {
 			return result{after: wait}
 		}
@@ -354,18 +373,24 @@ func ours(s *corev1.Secret, nsUID string, uid types.UID) bool {
 }
 
 // clusterUID is the UID of the kube-system namespace, the cluster's.
+// The read goes without e.mu, which every worker and informer handler takes: an API server slow to
+// answer would hold them all. Two passes may read it at once, to the same value.
 func (e *Enroller) clusterUID(ctx context.Context) (string, error) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.kubeSystemUID == "" {
-		ns, err := e.Kube.CoreV1().Namespaces().Get(ctx, metav1.NamespaceSystem, metav1.GetOptions{})
-		if err != nil {
-			return "", fmt.Errorf("reading namespace %s, the cluster's UID: %w", metav1.NamespaceSystem, err)
-		}
-		e.kubeSystemUID = string(ns.UID)
+	uid := e.kubeSystemUID
+	e.mu.Unlock()
+	if uid != "" {
+		return uid, nil
 	}
+	ns, err := e.Kube.CoreV1().Namespaces().Get(ctx, metav1.NamespaceSystem, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("reading namespace %s, the cluster's UID: %w", metav1.NamespaceSystem, err)
+	}
+	e.mu.Lock()
+	e.kubeSystemUID = string(ns.UID)
+	e.mu.Unlock()
 
-	return e.kubeSystemUID, nil
+	return string(ns.UID), nil
 }
 
 // clearSecret deletes a Secret that is not this RetycIdentity's (left by a previous one, or by a
@@ -478,9 +503,7 @@ func (p *pass) enroll(ctx context.Context, w *worker, org, nsUID, clusterUID str
 	}
 	if enrolledReason(st) != ReasonPending {
 		p.setEnrolled(PhasePending, ReasonPending, "enrolling")
-		if err := p.writeStatus(ctx); err != nil {
-			klog.Errorf("enroller: writing the status of %s/%s: %v", ri.Namespace, ri.Name, err)
-		}
+		p.writeStatusNow(ctx)
 	}
 
 	params := retycclient.EnrollParams{OrganizationID: org, Dir: dir, Name: e.machineName(ri), ClusterUID: clusterUID}
@@ -500,9 +523,7 @@ func (p *pass) enroll(ctx context.Context, w *worker, org, nsUID, clusterUID str
 	release, ok := e.acquireSlot(enrollCtx, func() {
 		p.setEnrolled(PhasePending, ReasonPending, fmt.Sprintf("waiting to enroll: %d enrollments are under way, "+
 			"the most the enroller runs at once (--max-enrollments)", cap(e.slots)))
-		if err := p.writeStatus(ctx); err != nil {
-			klog.Errorf("enroller: writing the status of %s/%s: %v", ri.Namespace, ri.Name, err)
-		}
+		p.writeStatusNow(ctx)
 		klog.Infof("enroller: %s/%s: waiting for one of the %d enrollments under way to end", ri.Namespace, ri.Name,
 			cap(e.slots))
 	})
@@ -572,6 +593,10 @@ func (p *pass) enroll(ctx context.Context, w *worker, org, nsUID, clusterUID str
 		return result{}
 	case retycclient.IsConfig(err):
 		msg := fmt.Sprintf("Retyc refused the enrollment: %v", err)
+		if retycclient.IsEnrollParams(err) {
+			// Refused by the library before any request: Retyc never saw it.
+			msg = fmt.Sprintf("invalid enrollment parameters, no request sent to Retyc: %v", err)
+		}
 		p.setEnrolled(PhaseRejected, ReasonConfigRefused, msg)
 		e.Events.Event(p.obj, corev1.EventTypeWarning, PhaseRejected, msg)
 		klog.Warningf("enroller: %s/%s: %s", ri.Namespace, ri.Name, msg)
@@ -619,9 +644,7 @@ func (p *pass) pending(ctx context.Context, ev retycclient.EnrollEvent, dir, nsU
 		msg += " before " + expires
 	}
 	p.setEnrolled(PhasePending, ReasonPending, msg)
-	if err := p.writeStatus(ctx); err != nil {
-		klog.Errorf("enroller: writing the status of %s/%s: %v", ri.Namespace, ri.Name, err)
-	}
+	p.writeStatusNow(ctx)
 	e.Events.Eventf(p.obj, corev1.EventTypeNormal, PhasePending, "Enrollment %s %s", st.EnrollmentID, msg)
 	klog.Infof("enroller: %s/%s: enrollment %s pending, fingerprint %s, expires %s", ri.Namespace, ri.Name,
 		st.EnrollmentID, st.Fingerprint, expires)
@@ -676,7 +699,7 @@ func (p *pass) approve(ctx context.Context, dir, nsUID, clusterUID string, ev re
 	}
 	if err := e.saveSecret(ctx, ri, dir, nsUID, clusterUID, st.Fingerprint, m.MachineID); err != nil {
 		// The keys were saved at the pending event: the next pass enrolls with them again, which
-		// the CLI answers from the approved request.
+		// the library answers from the approved request.
 		st.Message = fmt.Sprintf("enrollment approved, but saving it: %v", err)
 
 		return result{after: e.retryDelay()}
@@ -749,22 +772,31 @@ func (e *Enroller) saveSecret(ctx context.Context, ri *RetycIdentity, dir, nsUID
 	})
 }
 
-// machineName is the display name of ri's machine: its spec's, or "<cluster name>/<namespace>",
-// cut to Retyc's bound.
+// machineName is the display name of ri's machine: its spec's, cut to Retyc's bound, or
+// "<cluster name>/<namespace>". The default one cuts the cluster name, never the namespace, so that
+// the machines of two namespaces never share a name: past the bound, the cluster name is shortened,
+// and dropped with its "/" when the namespace (63 characters at most) leaves no room for it.
 func (e *Enroller) machineName(ri *RetycIdentity) string {
-	name := ri.Spec.DisplayName
-	if name == "" {
-		cluster := e.ClusterName
-		if cluster == "" {
-			cluster = DefaultClusterName
+	if name := ri.Spec.DisplayName; name != "" {
+		if r := []rune(name); len(r) > maxNameLength {
+			name = string(r[:maxNameLength])
 		}
-		name = cluster + "/" + ri.Namespace
+
+		return name
 	}
-	if r := []rune(name); len(r) > maxNameLength {
-		name = string(r[:maxNameLength])
+	cluster := e.ClusterName
+	if cluster == "" {
+		cluster = DefaultClusterName
+	}
+	room := maxNameLength - len("/") - utf8.RuneCountInString(ri.Namespace)
+	if room < 1 {
+		return ri.Namespace
+	}
+	if r := []rune(cluster); len(r) > room {
+		cluster = string(r[:room])
 	}
 
-	return name
+	return cluster + "/" + ri.Namespace
 }
 
 // setEnrolled sets the phase, the message and the Enrolled condition. Approved drops the request's
@@ -825,6 +857,17 @@ func (p *pass) writeStatus(ctx context.Context) error {
 
 		return err
 	})
+}
+
+// writeStatusNow stores the status as it stands in the middle of a pass, an error logged: the end of
+// the pass writes it again. Nothing while the enroller stops, when the write can only fail.
+func (p *pass) writeStatusNow(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	if err := p.writeStatus(ctx); err != nil {
+		klog.Errorf("enroller: writing the status of %s/%s: %v", p.ri.Namespace, p.ri.Name, err)
+	}
 }
 
 // updateFinalizers adds or removes the enroller's finalizer.
@@ -916,6 +959,8 @@ func (p *pass) finalize(ctx context.Context) result {
 	e.dropKeptDir(ri.UID)
 	e.mu.Lock()
 	delete(e.lastAuth, ri.UID)
+	delete(e.authDue, ri.UID)
+	delete(e.refusals, ri.UID)
 	e.mu.Unlock()
 
 	return result{gone: true}

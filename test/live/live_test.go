@@ -132,8 +132,9 @@ func TestLive(t *testing.T) {
 	if _, err := c.DeleteSpace(ctx, created.ID); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	if _, err := c.DeleteSpace(ctx, created.ID); !retycclient.IsNotFound(err) {
-		t.Fatalf("second delete: want not_found, got %v", err)
+	// DeleteVolume's idempotence rests on it: the API's own DATAROOM_NOT_FOUND, not any 404.
+	if _, err := c.DeleteSpace(ctx, created.ID); !retycclient.IsSpaceGone(err) {
+		t.Fatalf("second delete: want the API's DATAROOM_NOT_FOUND, got %v", err)
 	}
 	// The listing may show a deleted space for a few seconds.
 	for deadline := time.Now().Add(30 * time.Second); find() != nil; time.Sleep(2 * time.Second) {

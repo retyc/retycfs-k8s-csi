@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -23,7 +24,10 @@ import (
 	dynfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
+
+	"github.com/retyc/retyc-cli/core/service"
 
 	"github.com/retyc/retycfs-k8s-csi/internal/driver"
 	"github.com/retyc/retycfs-k8s-csi/internal/identity"
@@ -40,7 +44,7 @@ const (
 	driverUID  = "retycfs-uid"
 )
 
-// fakeRetyc is the CLI: it writes keys when the directory has none, then plays outcome.
+// fakeRetyc is the Retyc library's enrollment: it writes keys when the directory has none, then plays outcome.
 type fakeRetyc struct {
 	ctx     context.Context // of the last call
 	calls   []retycclient.EnrollParams
@@ -78,7 +82,7 @@ func approve(dir string, emit func(retycclient.EnrollEvent)) error {
 		[]byte(`{"machine_id":"m-1","client_id":"machine-m-1","organization_id":"`+org+`"}`), 0o600); err != nil {
 		return err
 	}
-	emit(retycclient.EnrollEvent{Event: retycclient.EnrollApproved, MachineID: "m-1", ClientID: "machine-m-1"})
+	emit(retycclient.EnrollEvent{Event: service.EnrollApproved, MachineID: "m-1", ClientID: "machine-m-1"})
 
 	return nil
 }
@@ -294,9 +298,13 @@ func TestNoOrganizationRejected(t *testing.T) {
 }
 
 func TestOtherNameIgnored(t *testing.T) {
-	v := newEnv(t, nil, identityObj(tenantNS, "other", "ri-1", map[string]any{"organizationID": org}))
-	if res := v.e.reconcile(context.Background(), nil, tenantNS, "other"); !res.gone || len(v.retyc.calls) != 0 {
-		t.Errorf("result %+v, %d calls", res, len(v.retyc.calls))
+	obj := identityObj(tenantNS, "other", "ri-1", map[string]any{"organizationID": org})
+	v := newEnv(t, nil, obj)
+	v.e.workers = map[string]*worker{}
+	v.e.event(context.Background(), obj, false)
+	v.e.event(context.Background(), cache.DeletedFinalStateUnknown{Key: tenantNS + "/other", Obj: obj}, true)
+	if len(v.e.workers) != 0 || len(v.retyc.calls) != 0 {
+		t.Errorf("%d workers, %d calls", len(v.e.workers), len(v.retyc.calls))
 	}
 }
 
@@ -391,8 +399,25 @@ func TestConfigRefusedRejected(t *testing.T) {
 	}
 	v.run(t, tenantNS)
 	v.run(t, tenantNS)
-	if st := v.status(t, tenantNS).Status; st.Phase != PhaseRejected || len(v.retyc.calls) != 1 {
+	if st := v.status(t, tenantNS).Status; st.Phase != PhaseRejected || len(v.retyc.calls) != 1 ||
+		!strings.HasPrefix(st.Message, "Retyc refused the enrollment") {
 		t.Errorf("status %+v after %d calls", st, len(v.retyc.calls))
+	}
+}
+
+// Parameters the library refuses before any request are not told as Retyc's refusal.
+func TestEnrollParamsRejected(t *testing.T) {
+	v := newEnv(t, nil, identityObj(tenantNS, ObjectName, "ri-1", map[string]any{"organizationID": "acme"}))
+	v.retyc.outcome = func(string, func(retycclient.EnrollEvent)) error {
+		perr := &service.EnrollParamError{Field: "OrganizationID", Problem: "must be an organization UUID"}
+
+		return &retycclient.Error{Op: "machine enroll", Kind: retycclient.KindConfig, Message: perr.Error(), Err: perr}
+	}
+	v.run(t, tenantNS)
+	st := v.status(t, tenantNS).Status
+	if st.Phase != PhaseRejected || strings.Contains(st.Message, "Retyc refused") ||
+		!strings.Contains(st.Message, "no request sent to Retyc") {
+		t.Errorf("status %+v", st)
 	}
 }
 
@@ -480,6 +505,42 @@ func TestFinalizerWithoutPV(t *testing.T) {
 		t.Errorf("finalizers = %v", f)
 	}
 	v.hasEvent(t, "MachineKept")
+}
+
+// A RetycIdentity gone leaves nothing of its auth checks behind.
+func TestFinalizerForgetsAuthState(t *testing.T) {
+	v := deleting(t)
+	v.e.lastAuth = map[types.UID]time.Time{"ri-1": v.now}
+	v.e.authDue = map[types.UID]bool{"ri-1": true}
+	v.e.refusals = map[types.UID]refusal{"ri-1": {checks: 1}}
+	v.run(t, tenantNS)
+	if len(v.e.lastAuth) != 0 || len(v.e.authDue) != 0 || len(v.e.refusals) != 0 {
+		t.Errorf("left: lastAuth %v, authDue %v, refusals %v", v.e.lastAuth, v.e.authDue, v.e.refusals)
+	}
+}
+
+// The cluster's UID is read from the API server without holding the enroller's lock, then cached.
+func TestClusterUIDUnlocked(t *testing.T) {
+	v := newEnv(t, nil)
+	gets := 0
+	v.kube().PrependReactor("get", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+		gets++
+		if !v.e.mu.TryLock() {
+			t.Error("the lock is held while the API server is read")
+		} else {
+			v.e.mu.Unlock()
+		}
+
+		return false, nil, nil
+	})
+	for range 2 {
+		if uid, err := v.e.clusterUID(context.Background()); err != nil || uid != kubeSysUID {
+			t.Fatalf("clusterUID = %q, %v", uid, err)
+		}
+	}
+	if gets != 1 {
+		t.Errorf("%d reads, want 1: cached", gets)
+	}
 }
 
 func TestFinalizerWithPVThenSweep(t *testing.T) {
@@ -571,11 +632,88 @@ func TestRefusedMachineCheckedSoon(t *testing.T) {
 		t.Fatalf("pass before RefusedAuthInterval: after = %s, want %s", res.after, DefaultRefusedAuthInterval/2)
 	}
 	v.now = v.now.Add(DefaultRefusedAuthInterval / 2)
-	if res := v.run(t, tenantNS); res.after != 0 {
-		t.Errorf("pass of an accepted machine: after = %s, want 0 (the informer's resync)", res.after)
+	if res := v.run(t, tenantNS); res.after != DefaultAuthInterval {
+		t.Errorf("pass of an accepted machine: after = %s, want %s", res.after, DefaultAuthInterval)
 	}
 	if !meta.IsStatusConditionTrue(v.status(t, tenantNS).Status.Conditions, ConditionActive) {
 		t.Error("Active not true once accepted again")
+	}
+}
+
+// An accepted machine is checked AuthInterval after its last check, whatever the phase of the
+// informer's resync: a resync pass in between does not check, and schedules the pass that does.
+func TestActiveCheckedEveryAuthInterval(t *testing.T) {
+	s := oldSecret()
+	s.Labels[LabelNamespaceUID], s.Labels[LabelIdentityUID] = tenantUID, "ri-1"
+	v := newEnv(t, []runtime.Object{s}, identityObj(tenantNS, ObjectName, "ri-1", map[string]any{"organizationID": org}))
+	checks := 0
+	v.e.Auth = func(context.Context, *identity.Credentials) error {
+		checks++
+
+		return nil
+	}
+	if res := v.run(t, tenantNS); res.after != DefaultAuthInterval || checks != 1 {
+		t.Fatalf("first pass: after = %s with %d checks", res.after, checks)
+	}
+	// A resync 4 minutes later: too early to check, the check stays due at 5 minutes.
+	v.now = v.now.Add(4 * time.Minute)
+	if res := v.run(t, tenantNS); res.after != time.Minute || checks != 1 {
+		t.Fatalf("resync pass: after = %s with %d checks, want 1m with 1", res.after, checks)
+	}
+	v.now = v.now.Add(time.Minute)
+	if res := v.run(t, tenantNS); res.after != DefaultAuthInterval || checks != 2 {
+		t.Fatalf("scheduled pass: after = %s with %d checks, want %s with 2", res.after, checks, DefaultAuthInterval)
+	}
+}
+
+// A machine refused check after check is checked less and less often: RefusedAuthInterval, then
+// doubled up to MaxRefusedAuthInterval. Accepted again, or another machine, starts over.
+func TestRefusedMachineBackoff(t *testing.T) {
+	s := oldSecret()
+	s.Labels[LabelNamespaceUID], s.Labels[LabelIdentityUID] = tenantUID, "ri-1"
+	v := newEnv(t, []runtime.Object{s}, identityObj(tenantNS, ObjectName, "ri-1", map[string]any{"organizationID": org}))
+	v.auth = fmt.Errorf("retyc not authenticated: %w", retycclient.ErrMachineRefused)
+	checks := 0
+	auth := v.e.Auth
+	v.e.Auth = func(ctx context.Context, c *identity.Credentials) error {
+		checks++
+
+		return auth(ctx, c)
+	}
+	// Each pass comes when the previous one asked: the delays double, then stay at the bound.
+	want := []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute,
+		DefaultMaxRefusedAuthInterval, DefaultMaxRefusedAuthInterval}
+	for i, w := range want {
+		res := v.run(t, tenantNS)
+		if res.after != w || checks != i+1 {
+			t.Fatalf("refusal %d: after = %s with %d checks, want %s with %d", i+1, res.after, checks, w, i+1)
+		}
+		v.now = v.now.Add(res.after)
+	}
+
+	// Accepted again: the next refusal is checked again after RefusedAuthInterval.
+	v.auth = nil
+	v.run(t, tenantNS)
+	v.now = v.now.Add(DefaultAuthInterval)
+	v.auth = fmt.Errorf("retyc not authenticated: %w", retycclient.ErrMachineRefused)
+	if res := v.run(t, tenantNS); res.after != DefaultRefusedAuthInterval {
+		t.Fatalf("refused after being accepted: after = %s, want %s", res.after, DefaultRefusedAuthInterval)
+	}
+	v.now = v.now.Add(DefaultRefusedAuthInterval)
+	if res := v.run(t, tenantNS); res.after != 2*DefaultRefusedAuthInterval {
+		t.Fatalf("second refusal: after = %s", res.after)
+	}
+
+	// Another machine in the Secret (re-enrolled): its backoff starts over.
+	v.now = v.now.Add(2 * DefaultRefusedAuthInterval)
+	cur := v.secret(t, s.Name)
+	cur.Data[identity.ClientKeyFile] = []byte("new")
+	if _, err := v.e.Kube.CoreV1().Secrets(driverNS).Update(context.Background(), cur,
+		metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if res := v.run(t, tenantNS); res.after != DefaultRefusedAuthInterval {
+		t.Fatalf("another machine refused: after = %s, want %s", res.after, DefaultRefusedAuthInterval)
 	}
 }
 
@@ -603,6 +741,31 @@ func TestMachineName(t *testing.T) {
 	}
 	ri.Spec.DisplayName = "mine"
 	if n := e.machineName(ri); n != "mine" {
+		t.Errorf("name = %q", n)
+	}
+	ri.Spec.DisplayName = strings.Repeat("é", 70)
+	if n := e.machineName(ri); n != strings.Repeat("é", maxNameLength) {
+		t.Errorf("long display name = %q", n)
+	}
+}
+
+// A long cluster name is cut, never the namespace: two namespaces never share a machine name.
+func TestMachineNameUnique(t *testing.T) {
+	e := &Enroller{ClusterName: strings.Repeat("c", 60)}
+	seen := map[string]string{}
+	for _, ns := range []string{"team-a", "team-b", strings.Repeat("n", 61) + "-a", strings.Repeat("n", 61) + "-b",
+		strings.Repeat("x", 62), strings.Repeat("y", 63)} {
+		n := e.machineName(&RetycIdentity{ObjectMeta: metav1.ObjectMeta{Namespace: ns}})
+		if utf8.RuneCountInString(n) > maxNameLength || !strings.HasSuffix(n, ns) {
+			t.Errorf("namespace %s: name %q", ns, n)
+		}
+		if other, ok := seen[n]; ok {
+			t.Errorf("namespaces %s and %s share the name %q", other, ns, n)
+		}
+		seen[n] = ns
+	}
+	if n := e.machineName(&RetycIdentity{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a"}}); n !=
+		strings.Repeat("c", maxNameLength-len("/team-a"))+"/team-a" {
 		t.Errorf("name = %q", n)
 	}
 }
@@ -732,6 +895,46 @@ func TestMaxEnrollments(t *testing.T) {
 	}
 }
 
+// An enrollment interrupted by the enroller stopping writes no status (it could only fail, with
+// context canceled) and schedules no retry.
+func TestStopInterruptsWithoutStatusWrite(t *testing.T) {
+	v := newEnv(t, nil, identityObj(tenantNS, ObjectName, "ri-1", map[string]any{"organizationID": org}))
+	v.e.Retyc = &blockingRetyc{interrupted: make(chan struct{})}
+	dyn := v.e.Dynamic.(*dynfake.FakeDynamicClient) //nolint:forcetypeassert // newEnv's
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan result)
+	go func() { done <- v.e.reconcile(ctx, &worker{}, tenantNS, ObjectName) }()
+	waitFor(t, func() bool { return v.status(t, tenantNS).Status.EnrollmentID == "enr-1" })
+	before := len(dyn.Actions())
+	cancel()
+	if res := <-done; res != (result{}) {
+		t.Errorf("result %+v, want none", res)
+	}
+	for _, a := range dyn.Actions()[before:] {
+		t.Errorf("%s %s after the stop", a.GetVerb(), a.GetResource().Resource)
+	}
+}
+
+// stop ends the workers, which only end with their context: it cancels it first.
+func TestStopCancelsWorkers(t *testing.T) {
+	// Rejected (no organization): its worker waits for the next event.
+	v := newEnv(t, nil, identityObj(tenantNS, ObjectName, "ri-1", map[string]any{}))
+	v.e.workers = map[string]*worker{}
+	ctx, cancel := context.WithCancel(context.Background())
+	v.e.enqueue(ctx, tenantNS, ObjectName)
+	waitFor(t, func() bool { return v.status(t, tenantNS).Status.Phase == PhaseRejected })
+	stopped := make(chan struct{})
+	go func() {
+		v.e.stop(cancel)
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop waits for workers that wait for their context")
+	}
+}
+
 func TestAcquireSlot(t *testing.T) {
 	e := &Enroller{MaxEnrollments: 2}
 	ctx := context.Background()
@@ -856,7 +1059,7 @@ func TestPendingSaveFailsResumesSameKeys(t *testing.T) {
 			t.Errorf("approval URI published with the keys unsaved: %+v", st)
 		}
 
-		return ctx.Err() // the CLI killed
+		return ctx.Err() // the enrollment interrupted
 	}
 	res := v.run(t, tenantNS)
 	if res.after == 0 {
@@ -920,7 +1123,7 @@ func TestApproveSaveFailsResumesFromSecret(t *testing.T) {
 		t.Errorf("status = %+v", st)
 	}
 
-	// The CLI answers from the approved request, with the Secret's keys: no new request.
+	// The library answers from the approved request, with the Secret's keys: no new request.
 	failing = false
 	v.retyc.outcome = approve
 	v.run(t, tenantNS)
@@ -941,7 +1144,7 @@ func TestResumedPendingKeepsStatus(t *testing.T) {
 	}
 	v.run(t, tenantNS)
 	expires := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
-	// Resumed, the CLI announces the request again without its URI, expiry or ID.
+	// Resumed, the library announces the request again without its URI, expiry or ID.
 	v.retyc.outcome = func(dir string, emit func(retycclient.EnrollEvent)) error {
 		emit(retycclient.EnrollEvent{Event: retycclient.EnrollPending, Fingerprint: "K7QF-2MXA"})
 		st := v.status(t, tenantNS).Status
@@ -1075,5 +1278,59 @@ func TestRetryOnDeniedDoesNotEnroll(t *testing.T) {
 	v.run(t, tenantNS)
 	if st := v.status(t, tenantNS).Status; st.Phase != PhaseDenied || len(v.retyc.calls) != 1 {
 		t.Errorf("status %+v after %d calls", st, len(v.retyc.calls))
+	}
+}
+
+// A Secret of the identity without any identity file (emptied by hand) enrolls anew rather than
+// panicking on its missing k8s.json.
+func TestOwnSecretWithoutData(t *testing.T) {
+	s := oldSecret()
+	s.Labels[LabelNamespaceUID], s.Labels[LabelIdentityUID] = tenantUID, "ri-1"
+	s.Data = nil
+	v := newEnv(t, []runtime.Object{s}, identityObj(tenantNS, ObjectName, "ri-1", map[string]any{"organizationID": org}))
+	v.retyc.outcome = func(dir string, emit func(retycclient.EnrollEvent)) error {
+		pendingEvent(dir, emit)
+
+		return approve(dir, emit)
+	}
+	v.run(t, tenantNS)
+	if st := v.status(t, tenantNS).Status; st.Phase != PhaseApproved || len(v.retyc.calls) != 1 {
+		t.Errorf("status %+v after %d calls", st, len(v.retyc.calls))
+	}
+}
+
+// panickingRetyc panics on the tenant's enrollment, approves the cluster's.
+type panickingRetyc struct{ panicked atomic.Int32 }
+
+func (b *panickingRetyc) Enroll(
+	_ context.Context, p retycclient.EnrollParams, emit func(retycclient.EnrollEvent),
+) error {
+	if p.ClusterUID != kubeSysUID {
+		b.panicked.Add(1)
+		panic("boom")
+	}
+
+	return approve(p.Dir, emit)
+}
+
+// A pass that panics is logged and tried again later: the process and the other identities live on.
+func TestRunSurvivesPanic(t *testing.T) {
+	v := newEnv(t, nil, identityObj(tenantNS, ObjectName, "ri-1", map[string]any{"organizationID": org}))
+	b := &panickingRetyc{}
+	v.e.Retyc = b
+	v.e.RetryDelay = 50 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error)
+	go func() { done <- v.e.Run(ctx) }()
+
+	waitFor(t, func() bool { return b.panicked.Load() >= 2 })
+	cluster := identityObj(driverNS, ObjectName, "ri-c", map[string]any{"organizationID": org})
+	if _, err := v.e.resource(driverNS).Create(ctx, cluster, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return v.status(t, driverNS).Status.Phase == PhaseApproved })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

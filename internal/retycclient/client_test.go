@@ -18,6 +18,7 @@ import (
 	"github.com/retyc/retyc-cli/core/auth"
 	"github.com/retyc/retyc-cli/core/config"
 	"github.com/retyc/retyc-cli/core/crypto"
+	"github.com/retyc/retyc-cli/core/errkind"
 	"github.com/retyc/retyc-cli/core/service"
 
 	"github.com/retyc/retycfs-k8s-csi/internal/identity"
@@ -75,12 +76,12 @@ func TestClassify(t *testing.T) {
 		return fmt.Errorf("doing it: %w", &api.HTTPError{Status: status, Code: code, Body: body})
 	}
 	type preds struct {
-		notFound, exhausted, capacity, shrink, validation, refused, config, conflict, forbidden, rate, old bool
+		notFound, exhausted, capacity, shrink, validation, refused, config, forbidden, rate, old bool
 	}
 	check := func(err error) preds {
 		return preds{
 			IsNotFound(err), IsStorageExhausted(err), IsCapacityRefused(err), IsNotEnlarged(err), IsValidation(err),
-			IsMachineRefused(err), IsConfig(err), IsConflict(err), IsForbidden(err), IsRateLimited(err), IsCLITooOld(err),
+			IsMachineRefused(err), IsConfig(err), IsForbidden(err), IsRateLimited(err), IsCLITooOld(err),
 		}
 	}
 	for _, tc := range []struct {
@@ -102,9 +103,9 @@ func TestClassify(t *testing.T) {
 			KindNotFound, preds{notFound: true},
 		},
 		{"410", httpErr(410, "", ""), KindGone, preds{notFound: true}},
-		{"409", httpErr(409, "", ""), KindConflict, preds{conflict: true}},
+		{"409", httpErr(409, "", ""), KindConflict, preds{}},
 		{"403", httpErr(403, "", ""), KindForbidden, preds{forbidden: true}},
-		{"423", httpErr(423, "", ""), KindLocked, preds{}},
+		{"423", httpErr(423, "", ""), errkind.Locked, preds{}},
 		{"426", httpErr(426, "", ""), KindCLITooOld, preds{old: true}},
 		{"plan code", httpErr(400, api.CodeStoragePlanExceeded, ""), KindPlanExceeded, preds{exhausted: true}},
 		{
@@ -301,7 +302,7 @@ func TestDeleteSpace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.SpaceID != d.ID || res.URI != "retyc://"+d.ID || res.DeletedCount != 1 {
+	if res.SpaceID != d.ID {
 		t.Fatalf("result = %+v", res)
 	}
 	if _, _, _, ok := srv.Space(d.ID); ok {
@@ -316,12 +317,15 @@ func TestListSpaces(t *testing.T) {
 	srv, id, c := fixture(t)
 	other := srv.NewIdentity(t, "m2")
 	srv.AddSpace(t, id.ClientID, api.Dataroom{ID: "dr-a", Title: "a", StorageCapacity: ptr(int64(20 << 30))})
-	srv.AddSpace(t, id.ClientID, api.Dataroom{ID: "dr-b", Title: "b", VersioningEnabled: ptr(false)})
+	srv.AddSpace(t, id.ClientID, api.Dataroom{ID: "dr-b", Title: "b", VersioningEnabled: ptr(false), Role: "admin"})
 	srv.AddSpace(t, other.ClientID, api.Dataroom{ID: "dr-c", Title: "c"})
 
 	list, err := c.ListSpaces(context.Background())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(list.Items) != 2 || list.Items[0].Role != RoleOwner || list.Items[1].Role != "admin" {
+		t.Fatalf("roles = %+v", list.Items)
 	}
 	if len(list.Items) != 2 || list.Items[0].ID != "dr-a" || *list.Items[0].StorageCapacity != 20<<30 ||
 		list.Items[0].VersioningEnabled != nil || list.Items[1].Title != "b" || *list.Items[1].VersioningEnabled ||
@@ -344,7 +348,7 @@ func TestQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	if q.CountDataroom != 3 || *q.MaxCountDataroom != 3 || q.UsedStorage != 5 || q.MaxStorage != 10 ||
-		!q.IsUploadReadOnly || q.MaxCountShare != nil {
+		!q.IsUploadReadOnly {
 		t.Fatalf("quota = %+v", q)
 	}
 	if q.HasSpaceQuota() {
@@ -363,11 +367,11 @@ func TestAddMember(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv.ResetLog()
-	if err := c.AddMember(ctx, res.ID, "alice@acme.fr", RoleAdmin); err != nil {
+	if err := c.AddMember(ctx, res.ID, "alice@acme.fr", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	_, members, rekeys, _ := srv.Space(res.ID)
-	if len(members) != 1 || members[0].Email != "alice@acme.fr" || members[0].Role != RoleAdmin || len(rekeys) != 1 {
+	if len(members) != 1 || members[0].Email != "alice@acme.fr" || members[0].Role != "admin" || len(rekeys) != 1 {
 		t.Fatalf("members = %+v, rekeys = %d", members, len(rekeys))
 	}
 	// The rekey opens with the member's key and the machine's.
@@ -383,7 +387,7 @@ func TestAddMember(t *testing.T) {
 			_ = json.Unmarshal(r.Body, &body)
 		}
 	}
-	if body["user_email"] != "alice@acme.fr" || body["role"] != RoleAdmin {
+	if body["user_email"] != "alice@acme.fr" || body["role"] != "admin" {
 		t.Fatalf("add body = %v", body)
 	}
 
@@ -394,6 +398,40 @@ func TestAddMember(t *testing.T) {
 	}
 	if err := c.AddMember(ctx, "dr-missing", "bob@acme.fr", RoleViewer); !IsNotFound(err) {
 		t.Fatalf("missing space = %v, want not found", err)
+	}
+}
+
+func TestListMembers(t *testing.T) {
+	srv, id, c := fixture(t)
+	ctx := context.Background()
+	res, err := c.CreateSpace(ctx, "pvc-1", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.AddMember(ctx, res.ID, "alice@acme.fr", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	srv.ResetLog()
+	members, err := c.ListMembers(ctx, res.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The owner, the identity, comes with the members it added.
+	if len(members) != 2 || members[0] != (Member{Email: id.ClientID, Role: RoleOwner}) ||
+		members[1] != (Member{Email: "alice@acme.fr", Role: "admin"}) {
+		t.Fatalf("members = %+v", members)
+	}
+	if r := srv.APIRequests(); len(r) != 1 || r[0].Route != retyctest.RouteListMembers ||
+		r[0].Path != "/dataroom/"+res.ID+"/users" {
+		t.Fatalf("requests = %+v", r)
+	}
+
+	if _, err := c.ListMembers(ctx, "dr-missing"); !IsSpaceGone(err) {
+		t.Fatalf("missing space = %v, want gone", err)
+	}
+	srv.Fail(retyctest.RouteListMembers, retyctest.Response{Status: 503, Detail: "unavailable"})
+	if _, err := c.ListMembers(ctx, res.ID); err == nil || IsNotFound(err) {
+		t.Fatalf("error = %v, want an error other than not found", err)
 	}
 }
 
@@ -575,7 +613,8 @@ func TestSessionEviction(t *testing.T) {
 // The sessions are bounded, the least recently used dropped first.
 func TestSessionsBounded(t *testing.T) {
 	srv := retyctest.New(t)
-	c := newClient(t, srv, func(o *Options) { o.MaxIdentities = 2 })
+	c := newClient(t, srv)
+	c.sessions.max = 2
 	ctx := context.Background()
 	ids := []*retyctest.Identity{srv.NewIdentity(t, "a"), srv.NewIdentity(t, "b"), srv.NewIdentity(t, "c")}
 	for _, id := range ids {
@@ -799,8 +838,8 @@ func TestEnrollParams(t *testing.T) {
 			// Through Enroll: a configuration error, before any request.
 			srv := retyctest.New(t)
 			err := newClient(t, srv).Enroll(context.Background(), bad, func(EnrollEvent) { t.Error("event emitted") })
-			if !IsConfig(err) {
-				t.Fatalf("Enroll = %v, want config", err)
+			if !IsConfig(err) || !IsEnrollParams(err) {
+				t.Fatalf("Enroll = %v, want config, refused locally", err)
 			}
 			if len(srv.Requests()) != 0 {
 				t.Fatal("a request was sent")
@@ -820,7 +859,7 @@ func TestEnroll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 2 || events[0].Event != EnrollPending || events[1].Event != EnrollApproved {
+	if len(events) != 2 || events[0].Event != EnrollPending || events[1].Event != service.EnrollApproved {
 		t.Fatalf("events = %+v", events)
 	}
 	pending, approved := events[0], events[1]
@@ -899,7 +938,7 @@ func TestEnrollAlreadyEnrolled(t *testing.T) {
 	if err := c.Enroll(context.Background(), p, func(ev EnrollEvent) { events = append(events, ev.Event) }); err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 1 || events[0] != EnrollApproved || len(srv.Requests()) != 0 {
+	if len(events) != 1 || events[0] != service.EnrollApproved || len(srv.Requests()) != 0 {
 		t.Fatalf("events = %q, requests = %d", events, len(srv.Requests()))
 	}
 	if _, err := os.Stat(filepath.Join(dir, identity.MachineFile)); err != nil {
@@ -913,14 +952,17 @@ func TestInvalidSpaceID(t *testing.T) {
 	srv, _, c := fixture(t)
 	ctx := context.Background()
 	for _, id := range []string{"", "dr-1/user/u-1", "dr-1?x=1", "dr-1#a", "dr-%2F", "dr 1"} {
-		if _, err := c.DeleteSpace(ctx, id); !IsNotFound(err) {
-			t.Errorf("DeleteSpace(%q) = %v, want not found", id, err)
+		if _, err := c.DeleteSpace(ctx, id); !IsNotFound(err) || !IsSpaceGone(err) {
+			t.Errorf("DeleteSpace(%q) = %v, want not found and gone", id, err)
 		}
 		if err := c.UpdateSpace(ctx, id, ptr(int64(21<<30)), nil); !IsNotFound(err) {
 			t.Errorf("UpdateSpace(%q) = %v, want not found", id, err)
 		}
 		if err := c.AddMember(ctx, id, "a@example.com", RoleViewer); !IsNotFound(err) {
 			t.Errorf("AddMember(%q) = %v, want not found", id, err)
+		}
+		if _, err := c.ListMembers(ctx, id); !IsNotFound(err) {
+			t.Errorf("ListMembers(%q) = %v, want not found", id, err)
 		}
 	}
 	if n := len(srv.Requests()); n != 0 {
