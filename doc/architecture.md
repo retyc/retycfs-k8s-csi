@@ -2,7 +2,7 @@
 
 `retycfs-k8s-csi` is a filesystem CSI driver in the same family as `csi-driver-nfs` or `csi-driver-smb`: no
 attach/detach step, no block devices, one shared filesystem per volume mounted on every node that needs it. The
-filesystem is a Retyc storage space, mounted with RetycFS, the filesystem built into `retyc-cli` (`retyc fs mount`). Each
+filesystem is a Retyc storage space, mounted with [RetycFS](https://retycfs.com), the filesystem built into `retyc-cli` (`retyc fs mount`). Each
 mount runs in its own pod, the **mount pod**, so that the node plugin holds no mount and can restart freely.
 
 ## Overview

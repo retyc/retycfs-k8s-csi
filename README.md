@@ -7,11 +7,13 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
+<p align="center"><b><a href="https://retycfs.com">retycfs.com</a></b>: the end-to-end encrypted file system for Linux and Kubernetes</p>
+
 # RetycFS CSI Driver
 
 **RetycFS CSI driver** is a CSI driver that uses your [Retyc](https://retyc.com) account to support dynamic
 provisioning of `ReadWriteMany` Kubernetes Persistent Volumes via Persistent Volume Claims. Each Persistent Volume is
-a Retyc storage space, mounted on the nodes with **RetycFS**, the filesystem of the
+a Retyc storage space, mounted on the nodes with **[RetycFS](https://retycfs.com)**, the filesystem of the
 [`retyc` CLI](https://github.com/retyc/retyc-cli), and encrypted end to end on the node before anything reaches the
 Retyc servers.
 
@@ -24,8 +26,9 @@ can be expanded, and their versioning switched through a VolumeAttributesClass.
 - nodes that can run RetycFS (see the [mount pods](doc/architecture.md#mount-pods)) and reach `api.retyc.com` and
   `auth.retyc.com`;
 - a namespace for the driver that allows privileged pods (Pod Security `privileged`): `retycfs-system`, created below;
-- a Retyc organization, its UUID, and an administrator of it who approves the driver's machine account. The driver
-  holds no token and no passphrase: it enrolls a [machine account](doc/configuration.md#identities).
+- a Retyc organization (a trial starts from [retycfs.com](https://retycfs.com)), its UUID, and an administrator of it
+  who approves the driver's machine account. The driver holds no token and no passphrase: it enrolls a
+  [machine account](doc/configuration.md#identities).
 - for a custom `mount.image.tag`: the same retyc-cli release as the `retyc-cli/core` library the driver links (v1.7.1,
   see `go.mod`; `make helm-lint` checks it). The chart's defaults already use it.
 
@@ -132,6 +135,7 @@ databases.
 
 ## Documentation
 
+- [retycfs.com](https://retycfs.com): what RetycFS is, its use cases, the web app, pricing and the FAQ
 - [charts/retycfs-csi/README.md](charts/retycfs-csi/README.md): chart values
 - [doc/configuration.md](doc/configuration.md): PVC annotations, static PVs, versioning, identities, storage space
   ownership transfer, Redis cache, metrics

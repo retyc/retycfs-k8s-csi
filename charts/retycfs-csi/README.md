@@ -3,6 +3,8 @@
 Helm chart for the [RetycFS CSI driver](https://github.com/retyc/retycfs-k8s-csi): `ReadWriteMany` Kubernetes volumes
 backed by Retyc storage spaces, with end-to-end post-quantum encryption.
 
+RetycFS, its use cases and its pricing are presented on **[retycfs.com](https://retycfs.com)**.
+
 ## Install
 
 The driver namespace runs privileged mount pods, so it needs the Pod Security label `privileged`. Use a namespace of
