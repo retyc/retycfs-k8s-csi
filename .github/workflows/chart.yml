@@ -47,7 +47,7 @@ jobs:
       # driver's own v* releases keep that spot.
       - name: chart-releaser
         id: cr
-        uses: helm/chart-releaser-action@v1.7.0
+        uses: helm/chart-releaser-action@v1.9.0
         with:
           charts_dir: charts
           mark_as_latest: false
@@ -57,7 +57,7 @@ jobs:
 
       - name: Set up cosign
         if: steps.cr.outputs.changed_charts != ''
-        uses: sigstore/cosign-installer@v4.1.2
+        uses: sigstore/cosign-installer@v4.1.4
 
       - name: Log in to GitHub Container Registry
         if: steps.cr.outputs.changed_charts != ''
@@ -95,7 +95,7 @@ jobs:
       # Artifact Hub reads an OCI repository's metadata (artifacthub-repo.yml) from its
       # "artifacthub.io" tag. Pushed on every run so edits to the file reach the registry.
       - name: Set up ORAS
-        uses: oras-project/setup-oras@v1
+        uses: oras-project/setup-oras@v2
 
       - name: Push Artifact Hub metadata
         run: |
