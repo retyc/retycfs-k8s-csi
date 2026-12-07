@@ -148,9 +148,9 @@ spec:
                 conditions:
                   description: >-
                     Enrolled (where the enrollment stands) and Active (the approved machine as Retyc sees
-                    it, checked every 5 minutes, every 30 s while refused, at once when a mount pod is
-                    refused; False with reason MachineRefused when disabled or
-                    deleted there, which only an administrator of Retyc can tell apart).
+                    it, checked every 5 minutes, at once when a mount pod is refused; a refused machine
+                    is checked after 30 s, then at twice the delay per consecutive refusal, up to
+                    5 minutes; False with reason MachineRefused when disabled or deleted there, which only an administrator of Retyc can tell apart).
                   type: array
                   x-kubernetes-list-type: map
                   x-kubernetes-list-map-keys: [type]

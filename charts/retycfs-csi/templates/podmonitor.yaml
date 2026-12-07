@@ -1,5 +1,5 @@
 {{- /*
-Prometheus Operator scrapes: both driver components on their HTTP port, and the mount pods (created
+Prometheus Operator scrapes: the three driver components (controller, node plugin, enroller) on their HTTP port, and the mount pods (created
 by the node plugin, not by Helm) on the CLI's metrics port.
 */ -}}
 {{- if .Values.metrics.podMonitor.enabled }}

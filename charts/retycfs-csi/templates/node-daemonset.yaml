@@ -39,7 +39,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.node.priorityClassName }}
-      priorityClassName: {{ . }}
+      priorityClassName: {{ . | quote }}
       {{- end }}
       containers:
         - name: node-driver-registrar
@@ -47,7 +47,7 @@ spec:
           imagePullPolicy: {{ .Values.node.registrar.image.pullPolicy }}
           args:
             - --csi-address=/csi/csi.sock
-            - --kubelet-registration-path={{ .Values.node.kubeletDir }}/plugins/{{ include "retycfs-csi.driverName" . }}/csi.sock
+            - {{ printf "--kubelet-registration-path=%s/plugins/%s/csi.sock" .Values.node.kubeletDir (include "retycfs-csi.driverName" .) | quote }}
           resources:
             {{- toYaml .Values.node.registrar.resources | nindent 12 }}
           volumeMounts:
@@ -112,7 +112,7 @@ spec:
             - name: socket-dir
               mountPath: /csi
             - name: pods-mount-dir
-              mountPath: {{ .Values.node.kubeletDir }}/pods
+              mountPath: {{ printf "%s/pods" .Values.node.kubeletDir | quote }}
               mountPropagation: Bidirectional
             # Holds kubelet's staging paths, <kubeletDir>/plugins/kubernetes.io/csi/<driver>/<sha>/globalmount.
             # Each mount pod receives only the <sha> directory of its own volume (Bidirectional) and
@@ -122,11 +122,11 @@ spec:
             # mount itself, no extra reference. A second, nested mount of a directory under it would
             # only show every mount twice.
             - name: plugin-dir
-              mountPath: {{ .Values.node.kubeletDir }}/plugins
+              mountPath: {{ printf "%s/plugins" .Values.node.kubeletDir | quote }}
               mountPropagation: Bidirectional
             # Emptied before every mount pod creation.
             - name: spool-dir
-              mountPath: {{ .Values.mount.spoolDir }}
+              mountPath: {{ .Values.mount.spoolDir | quote }}
             - name: mount-config
               mountPath: /etc/retycfs-csi
               readOnly: true
@@ -138,23 +138,23 @@ spec:
       volumes:
         - name: socket-dir
           hostPath:
-            path: {{ .Values.node.kubeletDir }}/plugins/{{ include "retycfs-csi.driverName" . }}
+            path: {{ printf "%s/plugins/%s" .Values.node.kubeletDir (include "retycfs-csi.driverName" .) | quote }}
             type: DirectoryOrCreate
         - name: registration-dir
           hostPath:
-            path: {{ .Values.node.kubeletDir }}/plugins_registry
+            path: {{ printf "%s/plugins_registry" .Values.node.kubeletDir | quote }}
             type: Directory
         - name: pods-mount-dir
           hostPath:
-            path: {{ .Values.node.kubeletDir }}/pods
+            path: {{ printf "%s/pods" .Values.node.kubeletDir | quote }}
             type: Directory
         - name: plugin-dir
           hostPath:
-            path: {{ .Values.node.kubeletDir }}/plugins
+            path: {{ printf "%s/plugins" .Values.node.kubeletDir | quote }}
             type: Directory
         - name: spool-dir
           hostPath:
-            path: {{ .Values.mount.spoolDir }}
+            path: {{ .Values.mount.spoolDir | quote }}
             type: DirectoryOrCreate
         - name: mount-config
           configMap:

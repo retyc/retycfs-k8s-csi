@@ -61,11 +61,11 @@ spec:
       message: "annotation {{ $k }}: want an integer between 0 and 4294967295"
       reason: Invalid
     {{- end }}
-    # time.ParseDuration's syntax (the regex keeps duration() from failing), and not negative.
+    # time.ParseDuration's syntax (the regex keeps duration() from failing), and above zero.
     - expression: >-
         !('csi.retycfs.com/cache-ttl' in variables.changed)
         || (variables.ann['csi.retycfs.com/cache-ttl'].matches(r'^[-+]?(0|(([0-9]+(\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$')
-            && duration(variables.ann['csi.retycfs.com/cache-ttl']) >= duration('0s'))
+            && duration(variables.ann['csi.retycfs.com/cache-ttl']) > duration('0s'))
       messageExpression: >-
         'annotation csi.retycfs.com/cache-ttl = "' + variables.ann['csi.retycfs.com/cache-ttl'] + '": want a positive Go duration (30s, 5m, 1h30m)'
       message: "annotation csi.retycfs.com/cache-ttl: want a positive Go duration (30s, 5m, 1h30m)"

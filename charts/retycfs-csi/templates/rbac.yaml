@@ -185,7 +185,9 @@ roleRef:
 # mounting a volume with the driver's own identity (no node-stage secrets), it reads its PV (by name
 # from the claim, else by listing them for the volume handle) and the PV's StorageClass: a tenant
 # class is refused. It checks a tenant identity against the claim's namespace (its UID). It watches
-# the RetycIdentities (their status only): a machine enabled again in Retyc revives its volumes.
+# the RetycIdentities (their status only; an informer, so list and watch): a machine enabled again
+# in Retyc revives its volumes. It reads its Node (its UID): the owner of a mount pod's Secret until
+# the pod exists, so that the garbage collector deletes the Secret with the node.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -193,9 +195,12 @@ metadata:
   labels:
     {{- include "retycfs-csi.labels" . | nindent 4 }}
 rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
   - apiGroups: ["csi.retycfs.com"]
     resources: ["retycidentities"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["list", "watch"]
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: ["get"]

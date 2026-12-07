@@ -75,7 +75,4 @@ Listing cache: Redis{{ if .Values.cache.redis.subchart.enabled }} (subchart, {{ 
 WARNING: several identities share this Redis (tenant StorageClasses) without cache.highConfidentiality: it holds
 every tenant's decrypted file and folder names. Set cache.highConfidentiality=true unless all tenants trust each other.
 {{- end }}
-{{- else if .Values.cache.redis.subchart.enabled }}
-
-WARNING: cache.redis.subchart.enabled deploys a Redis, but cache.store is memory: the mount pods do not use it.
 {{- end }}

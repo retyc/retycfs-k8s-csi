@@ -4,8 +4,3 @@
 
 # Repository ID shown in the Artifact Hub control panel (a UUID), for the Verified Publisher badge.
 repositoryID: eccdbdb5-e110-43f4-8ef0-e583b009e8ba
-
-# Artifact Hub users allowed to claim ownership of the repository.
-# owners:
-#   - name: Retyc
-#     email: contact@example.com
