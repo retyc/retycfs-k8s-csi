@@ -62,6 +62,14 @@ helm-lint:
 	.github/scripts/check-cli-version.sh $(CHART)
 	helm template x $(CHART) --set identity.organizationID=0190a7f4-0000-7000-8000-000000000001 >/dev/null
 	helm template x $(CHART) >/dev/null
+	! helm template x $(CHART) --set controller.replica=2 >/dev/null 2>&1
+	! helm template x $(CHART) --set credentials.existingSecret=s >/dev/null 2>&1
+	for v in dev prod; do \
+		helm template x $(CHART) --set identity.organizationID=0190a7f4-0000-7000-8000-000000000001 -f examples/helm-values/$$v-vm-values.yaml >/dev/null && \
+		helm template x $(CHART) --set identity.organizationID=0190a7f4-0000-7000-8000-000000000001 -f examples/helm-values/$$v-vm-values.yaml -f examples/helm-values/redis-values.yaml >/dev/null || exit 1; \
+	done
+	helm template x $(CHART) --show-only templates/controller-deployment.yaml | grep -q 'type: Recreate'
+	! helm template x $(CHART) --set controller.replicas=3 --show-only templates/controller-deployment.yaml | grep -q 'strategy:'
 
 ## Render the chart with default values to stdout.
 helm-template:
