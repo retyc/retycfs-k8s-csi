@@ -15,6 +15,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -45,6 +46,12 @@ type env struct {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	e := &env{t: t, kube: fake.NewClientset(), now: time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)}
+	// Every node exists, its UID node-uid-<name>.
+	e.kube.PrependReactor("get", "nodes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		name := a.(k8stesting.GetAction).GetName()
+
+		return true, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID("node-uid-" + name)}}, nil
+	})
 	uids := 0
 	e.kube.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		uids++
@@ -259,9 +266,9 @@ func TestEnsureCreatesPodAndSecret(t *testing.T) {
 	if got := strings.Join(c.Args, " "); got != wantArgs {
 		t.Errorf("args =\n%s\nwant\n%s", got, wantArgs)
 	}
-	// Defaults (50m, 256Mi / 512Mi) with the spec's limits on top.
+	// Defaults (50m, 96Mi / 384Mi) with the spec's limits on top.
 	r := c.Resources
-	if r.Requests.Cpu().String() != "50m" || r.Requests.Memory().String() != "256Mi" ||
+	if r.Requests.Cpu().String() != "50m" || r.Requests.Memory().String() != "96Mi" ||
 		r.Limits.Cpu().String() != "1" || r.Limits.Memory().String() != "1Gi" {
 		t.Errorf("resources = %v", r)
 	}
@@ -350,16 +357,41 @@ func TestResources(t *testing.T) {
 	m := New(nil, Config{})
 	spec := &Spec{Resources: corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
-		Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")},
+		Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("64Mi")},
 	}}
 	r := m.resources(spec)
 	// The default request above the new limit follows it; the explicit CPU request is kept.
-	if r.Requests.Cpu().String() != "200m" || r.Requests.Memory().String() != "128Mi" ||
-		r.Limits.Memory().String() != "128Mi" || !r.Limits.Cpu().IsZero() {
+	if r.Requests.Cpu().String() != "200m" || r.Requests.Memory().String() != "64Mi" ||
+		r.Limits.Memory().String() != "64Mi" || !r.Limits.Cpu().IsZero() {
 		t.Errorf("resources = %v", r)
 	}
-	if r := m.resources(&Spec{}); r.Requests.Memory().String() != "256Mi" || r.Limits.Memory().String() != "512Mi" {
+	if r := m.resources(&Spec{}); r.Requests.Memory().String() != "96Mi" || r.Limits.Memory().String() != "384Mi" {
 		t.Errorf("defaults = %v", r)
+	}
+}
+
+// A request a claim asks for above the limit its pod gets (the default one, or its own) is lowered
+// to that limit and reported: the API server would refuse the pod, and the stage retry forever.
+func TestResourcesRequestAboveLimit(t *testing.T) {
+	m := New(nil, Config{})
+	limits := m.Config().Resources.Limits
+	defaultLimit := limits.Memory().String()
+	asked := corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("16Gi")}}
+	if r := m.resources(&Spec{Resources: asked}); r.Requests.Memory().String() != defaultLimit {
+		t.Errorf("memory request = %s, want the default limit %s", r.Requests.Memory(), defaultLimit)
+	}
+	_, lowered := m.Capped(asked)
+	if want := "memory request 4Gi lowered to its limit " + defaultLimit; len(lowered) != 2 || lowered[1] != want {
+		t.Errorf("lowered = %q, want the ceiling then %q", lowered, want)
+	}
+
+	asked.Limits = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}
+	asked.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	if r := m.resources(&Spec{Resources: asked}); r.Requests.Cpu().String() != "500m" {
+		t.Errorf("cpu request = %s, want its limit", r.Requests.Cpu())
+	}
+	if _, lowered := m.Capped(asked); len(lowered) != 1 || lowered[0] != "cpu request 1 lowered to its limit 500m" {
+		t.Errorf("lowered = %q", lowered)
 	}
 }
 
@@ -389,7 +421,8 @@ func TestResourcesCapped(t *testing.T) {
 		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
 	}})
 	r = m.resources(&Spec{Resources: asked})
-	if r.Requests.Cpu().String() != "2" || r.Requests.Memory().String() != "512Mi" ||
+	// The CPU request, at its ceiling of 2, is above the CPU limit lowered to 1: lowered to it.
+	if r.Requests.Cpu().String() != "1" || r.Requests.Memory().String() != "512Mi" ||
 		r.Limits.Cpu().String() != "1" || r.Limits.Memory().String() != "8Gi" {
 		t.Errorf("resources under configured ceilings = %v", r)
 	}
@@ -462,7 +495,7 @@ func TestSecretPerPod(t *testing.T) {
 	spec := testSpec()
 	spec.Cache.RedisURL = "redis://redis:6379"
 	// Left by a creation that failed between the Secret and the pod.
-	orphan := e.m.buildSecret(spec, "x")
+	orphan := e.m.buildSecret(spec, "x", metav1.OwnerReference{APIVersion: "v1", Kind: "Node", Name: "node-a"})
 	if _, err := e.kube.CoreV1().Secrets(testNS).Create(ctx, orphan, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -487,9 +520,212 @@ func TestSecretPerPod(t *testing.T) {
 	if _, ok := s.Data[secretRedisURL]; ok || len(s.OwnerReferences) != 1 || s.OwnerReferences[0].UID != next.Pod.UID {
 		t.Errorf("new secret: keys %d, owners %+v", len(s.Data), s.OwnerReferences)
 	}
-	// The former Secret keeps its owner: the garbage collector deletes it with the former pod.
-	if old := e.secret(firstSecret); old.OwnerReferences[0].UID != first.Pod.UID {
-		t.Errorf("former secret owners = %+v", old.OwnerReferences)
+	// The former Secret, kept while the pod was replaced, goes once the new pod exists.
+	if _, err := e.kube.CoreV1().Secrets(testNS).Get(ctx, firstSecret, metav1.GetOptions{}); err == nil {
+		t.Error("the former secret must go once the new pod exists")
+	}
+}
+
+// A pod released to be replaced whose successor could not be created (the pod refused, ctx
+// cancelled in Prepare) leaves the Secret created for that successor, without owner: Pending finds
+// the volume and SpecOf rebuilds the same Spec from it, credentials included, even on another Manager
+// (a node plugin restarted); the next Ensure creates the pod and the Secret goes. A Secret refused
+// releases nothing: the former pod is still the record.
+func TestReplaceFailsAfterRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		resource string
+	}{
+		{"secret refused", "secrets"},
+		{"pod refused", "pods"},
+		{"ctx cancelled", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			spec := testSpec()
+			first := e.ensure(spec)
+			e.exit(first.Name, ExitFailed, time.Hour)
+			e.ensure(spec) // counts the exit: kept until its restart time
+			e.now = e.now.Add(time.Hour)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			failed := false
+			fail := func(resource string) k8stesting.ReactionFunc {
+				return func(k8stesting.Action) (bool, runtime.Object, error) {
+					if failed || tc.resource != resource {
+						return false, nil, nil
+					}
+					failed = true
+
+					return true, nil, errors.New("admission webhook refused it")
+				}
+			}
+			e.kube.PrependReactor("create", "secrets", fail("secrets"))
+			e.kube.PrependReactor("create", "pods", fail("pods"))
+			if tc.resource == "" {
+				e.m.Prepare = func(context.Context, *Spec) error {
+					cancel() // SIGTERM of the node plugin, mid-replacement
+
+					return ctx.Err()
+				}
+			}
+			if _, err := e.m.Ensure(ctx, spec); err == nil {
+				t.Fatal("Ensure succeeded")
+			}
+			if tc.resource == "secrets" {
+				if e.gone(first.Name) {
+					t.Fatal("the former pod was released without a Secret for its successor")
+				}
+				if st := e.ensure(spec); st.Phase != PhasePending || e.secretCount() != 1 {
+					t.Fatalf("Ensure once the API accepts the secret = %s, %d secrets", st.Phase, e.secretCount())
+				}
+
+				return
+			}
+			if !e.gone(first.Name) {
+				t.Fatal("the former pod was not released")
+			}
+			// The garbage collector deletes what the released pod still owns.
+			secrets, _ := e.kube.CoreV1().Secrets(testNS).List(context.Background(), metav1.ListOptions{})
+			for _, s := range secrets.Items {
+				if slices.ContainsFunc(s.OwnerReferences, func(r metav1.OwnerReference) bool { return r.UID == first.Pod.UID }) {
+					_ = e.kube.CoreV1().Secrets(testNS).Delete(context.Background(), s.Name, metav1.DeleteOptions{})
+				}
+			}
+
+			// Another Manager: what was in memory is lost.
+			m := New(e.kube, e.m.Config())
+			m.Now = e.m.Now
+			pending, err := m.Pending(context.Background(), spec.NodeName, "")
+			if err != nil || len(pending) != 1 || pending[0].VolumeID != spec.VolumeID ||
+				pending[0].StagingPath != spec.StagingPath || pending[0].Phase != PhaseAbsent {
+				t.Fatalf("Pending = %+v, %v; want the volume", pending, err)
+			}
+			got, err := m.SpecOf(context.Background(), pending[0], spec.Cache)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.ConfigHash(got) != m.ConfigHash(spec) || got.StagingPath != spec.StagingPath ||
+				got.PVCName != spec.PVCName || got.PVCNamespace != spec.PVCNamespace {
+				t.Fatalf("SpecOf = %+v, want %+v", got, spec)
+			}
+			st, err := m.Ensure(context.Background(), got)
+			if err != nil || st.Phase != PhasePending {
+				t.Fatalf("Ensure = %s, %v; want a new pod", st.Phase, err)
+			}
+			if p := e.pod(st.Name); p.Annotations[AnnotationConfigHash] != first.ConfigHash {
+				t.Fatal("the new pod runs another config")
+			}
+			if n := e.secretCount(); n != 1 {
+				t.Fatalf("%d secrets left, want the new pod's only", n)
+			}
+			if pending, _ := m.Pending(context.Background(), spec.NodeName, ""); len(pending) != 0 {
+				t.Fatalf("Pending = %+v once the pod exists", pending)
+			}
+		})
+	}
+}
+
+// Until its pod exists, a Secret is owned by the Node, so that the garbage collector deletes it with
+// the node should its node plugin never come back to; then by its pod alone. No Node, no Secret.
+func TestSecretOwnedByNodeUntilPod(t *testing.T) {
+	e := newEnv(t)
+	spec := testSpec()
+	refused := false
+	e.kube.PrependReactor("create", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if refused {
+			return false, nil, nil
+		}
+		refused = true
+
+		return true, nil, errors.New("exceeded quota")
+	})
+	if _, err := e.m.Ensure(context.Background(), spec); err == nil {
+		t.Fatal("Ensure succeeded with the pod refused")
+	}
+	secrets, _ := e.kube.CoreV1().Secrets(testNS).List(context.Background(), metav1.ListOptions{})
+	if len(secrets.Items) != 1 {
+		t.Fatalf("%d secrets, want the pending one", len(secrets.Items))
+	}
+	want := metav1.OwnerReference{APIVersion: "v1", Kind: "Node", Name: "node-a", UID: "node-uid-node-a"}
+	if owners := secrets.Items[0].OwnerReferences; len(owners) != 1 || owners[0] != want {
+		t.Fatalf("owners of the pending secret = %+v, want %+v", owners, want)
+	}
+	st := e.ensure(spec)
+	owners := e.secret(st.Pod.Annotations[AnnotationSecret]).OwnerReferences
+	if len(owners) != 1 || owners[0].Kind != "Pod" || owners[0].UID != st.Pod.UID {
+		t.Fatalf("owners once the pod exists = %+v", owners)
+	}
+
+	e = newEnv(t)
+	e.kube.PrependReactor("get", "nodes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(corev1.Resource("nodes"), a.(k8stesting.GetAction).GetName())
+	})
+	if _, err := e.m.Ensure(context.Background(), spec); err == nil || e.secretCount() != 0 || !e.gone(st.Name) {
+		t.Fatalf("Ensure without the Node = %v, %d secrets", err, e.secretCount())
+	}
+}
+
+// A pod created whose Secret did not get it as owner: Settle sets it and deletes the volume's other
+// Secrets; a pod finished is left to Ensure.
+func TestSettle(t *testing.T) {
+	e := newEnv(t)
+	spec := testSpec()
+	failed := false
+	e.kube.PrependReactor("patch", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if failed {
+			return false, nil, nil
+		}
+		failed = true
+
+		return true, nil, errors.New("etcd timeout")
+	})
+	if _, err := e.m.Ensure(context.Background(), spec); err == nil {
+		t.Fatal("Ensure succeeded with the owner not set")
+	}
+	st, _ := e.m.Get(context.Background(), "node-a", "dr-1")
+	if pending, _ := e.m.Pending(context.Background(), "node-a", ""); len(pending) != 1 {
+		t.Fatalf("Pending = %+v, want the volume", pending)
+	}
+	if err := e.m.Settle(context.Background(), "node-a", "dr-1"); err != nil {
+		t.Fatal(err)
+	}
+	if owners := e.secret(st.Pod.Annotations[AnnotationSecret]).OwnerReferences; len(owners) != 1 ||
+		owners[0].UID != st.Pod.UID {
+		t.Fatalf("owners after Settle = %+v", owners)
+	}
+	if pending, _ := e.m.Pending(context.Background(), "node-a", ""); len(pending) != 0 {
+		t.Fatalf("Pending after Settle = %+v", pending)
+	}
+}
+
+// The record of a volume's mount among several Secrets without a pod as owner is the newest by
+// AnnotationCreatedAt, whatever their names, though created within the same second.
+func TestPendingNewest(t *testing.T) {
+	e := newEnv(t)
+	spec := testSpec()
+	second := metav1.NewTime(e.now)
+	node := metav1.OwnerReference{APIVersion: "v1", Kind: "Node", Name: "node-a"}
+	for i, c := range []struct{ name, at, key string }{
+		{"z", "2026-10-14T12:00:00.1Z", "older"}, {"a", "2026-10-14T12:00:00.9Z", "newer"},
+		{"m", "2026-10-14T12:00:00.5Z", "middle"},
+	} {
+		spec.Credentials = testCredentials(c.key)
+		s := e.m.buildSecret(spec, e.m.ConfigHash(spec), node)
+		s.Name = Name("node-a", "dr-1") + "-" + c.name
+		s.CreationTimestamp = second
+		s.Annotations[AnnotationCreatedAt] = c.at
+		if _, err := e.kube.CoreV1().Secrets(testNS).Create(context.Background(), s, metav1.CreateOptions{}); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	pending, err := e.m.Pending(context.Background(), "node-a", "dr-1")
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("Pending = %+v, %v", pending, err)
+	}
+	got, err := e.m.SpecOf(context.Background(), pending[0], Cache{})
+	if err != nil || string(got.Credentials.Files[identity.ClientKeyFile]) != "newer" {
+		t.Fatalf("SpecOf = %v, want the newest record", err)
 	}
 }
 
@@ -590,6 +826,46 @@ func TestEnsureReleasesStuckPod(t *testing.T) {
 	e.now = e.now.Add(time.Minute)
 	if got := e.ensure(spec); got.Phase != PhasePending {
 		t.Fatalf("recreate: phase = %s", got.Phase)
+	}
+}
+
+// A pod stuck terminating whose mount still answers, or cannot tell, is neither replaced nor
+// released by Delete: its process may still run.
+func TestStuckPodWithLiveMountKept(t *testing.T) {
+	e := newEnv(t)
+	spec := testSpec()
+	st := e.ensure(spec)
+	e.running(st.Name)
+	answers, check := true, error(nil)
+	e.m.MountAnswers = func(_ context.Context, staging string) (bool, error) {
+		if staging != spec.StagingPath {
+			t.Errorf("MountAnswers(%q)", staging)
+		}
+
+		return answers, check
+	}
+	if err := e.kube.CoreV1().Pods(testNS).Delete(context.Background(), st.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	e.now = e.now.Add(time.Hour)
+	e.ensure(spec) // counts the exit: kept until its restart time
+	e.now = e.now.Add(time.Hour)
+	for _, err := range []error{nil, errors.New("does not answer")} {
+		check = err
+		if got, err := e.m.Ensure(context.Background(), spec); got.Phase != PhaseTerminating || e.gone(st.Name) ||
+			(err == nil) != (check == nil) {
+			t.Fatalf("Ensure = %s, %v; want the pod kept", got.Phase, err)
+		}
+		if got, _ := e.m.Delete(context.Background(), "node-a", "dr-1"); got.Phase != PhaseTerminating || e.gone(st.Name) {
+			t.Fatalf("Delete = %s; want the pod kept", got.Phase)
+		}
+	}
+	if e.prepared != 1 || e.secretCount() != 1 {
+		t.Fatalf("prepared = %d, secrets = %d: a replacement started", e.prepared, e.secretCount())
+	}
+	answers, check = false, nil
+	if got := e.ensure(spec); got.Phase != PhasePending || got.Pod.UID == st.Pod.UID {
+		t.Fatalf("Ensure once the mount is dead = %s", got.Phase)
 	}
 }
 
@@ -1084,5 +1360,43 @@ func TestLostWrites(t *testing.T) {
 		if !strings.HasPrefix(label, tc.label) || strings.Contains(label, "writes lost") != tc.want {
 			t.Errorf("%s: ExitLabel = %q, want %q..., writes lost = %t", tc.name, label, tc.label, tc.want)
 		}
+	}
+}
+
+// A former pod whose Secret never got it as owner (settle failed) loses that Secret when its
+// replacement starts; should the release then fail, the Secret made for the successor is what the
+// spec is rebuilt from.
+func TestSpecOfFormerPodWithoutItsSecret(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	spec := testSpec()
+	name := Name(spec.NodeName, spec.VolumeID)
+	failSecretPatch, failPodPatch := true, false
+	e.kube.PrependReactor("patch", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return failSecretPatch, nil, errors.New("api down")
+	})
+	e.kube.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return failPodPatch, nil, errors.New("api down")
+	})
+	if _, err := e.m.Ensure(ctx, spec); err == nil {
+		t.Fatal("Ensure succeeded although the Secret could not be given its pod")
+	}
+	failSecretPatch = false
+	e.exit(name, 1, 0)
+	failPodPatch = true
+	for range 3 { // the exit is counted, then the release of the pod fails
+		e.now = e.now.Add(time.Hour)
+		_, _ = e.m.Ensure(ctx, spec)
+	}
+	st, err := e.m.Get(ctx, spec.NodeName, spec.VolumeID)
+	if err != nil || st.Pod == nil {
+		t.Fatalf("Get = %+v, %v, want the former pod still there", st, err)
+	}
+	got, err := e.m.SpecOf(ctx, st, Cache{})
+	if err != nil {
+		t.Fatalf("SpecOf of a former pod whose Secret is gone: %v", err)
+	}
+	if got.VolumeID != spec.VolumeID || got.StagingPath != spec.StagingPath {
+		t.Fatalf("SpecOf = %+v, want the spec of %+v", got, spec)
 	}
 }

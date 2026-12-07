@@ -14,6 +14,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	mountutils "k8s.io/mount-utils"
 
@@ -97,8 +98,10 @@ func (s *NodeServer) mountInfo() ([]mountutils.MountInfo, error) {
 }
 
 // Recover reconciles the mount pods of the node with the mounts, the pods being the only record
-// of the staged volumes: for each pod whose volume is staged (kubelet's vol_data.json is next to its
-// staging path, recorded on the pod, or pod target paths still bind its mount), a dead pod is
+// of the staged volumes (with, for a pod whose successor could not be created, the Secret made for
+// that successor: see withPending): for each pod whose volume is staged (kubelet's
+// vol_data.json is next to its staging path, recorded on the pod, or pod target paths still bind
+// its mount), a dead pod is
 // recreated on the staging path (after unmounting the dead mount) and a bind mount of the staging
 // path is stacked on every pod target path still bound to a dead mount. Pods mounting the volume
 // with mountPropagation HostToContainer see it come back; the others do at their next container
@@ -107,20 +110,32 @@ func (s *NodeServer) mountInfo() ([]mountutils.MountInfo, error) {
 // serving CSI requests, then from Watch; a node plugin restart cuts no mount. Nothing is deleted or
 // created when the API cannot be read.
 func (s *NodeServer) Recover(ctx context.Context) {
+	// Before the list: an exit reported after it may be of a pod the list does not show yet.
+	var reported []types.UID
+	s.exitReported.Range(func(uid, _ any) bool {
+		reported = append(reported, uid.(types.UID)) //nolint:forcetypeassert // only UIDs are stored
+
+		return true
+	})
+	s.pruneBusy()
 	states, err := s.Pods.List(ctx, s.NodeID)
 	if err != nil {
 		klog.Warningf("recovery: %v", err)
 
 		return
 	}
+	s.pruneReported(reported, states)
+	states, unsettled := s.withPending(ctx, states)
 	results := make([]string, len(states))
 	var wg sync.WaitGroup
 	for i, st := range states {
 		wg.Go(func() {
-			defer s.locks.Lock(st.VolumeID)()
-			state, _, err := s.recoverVolume(ctx, st.VolumeID, false)
+			state, _, err := s.repairLocked(ctx, st.VolumeID, unsettled[st.VolumeID])
 			if err != nil {
 				klog.Errorf("recovery: volume %s: %v", st.VolumeID, err)
+				if state == "" {
+					state = metricState(st.Phase) // as listed
+				}
 			}
 			results[i] = state
 		})
@@ -129,13 +144,60 @@ func (s *NodeServer) Recover(ctx context.Context) {
 
 	outdated := 0
 	for _, st := range states {
-		if st.CLIVersion != s.Pods.Config().CLIVersion {
+		if st.Phase != mountpod.PhaseAbsent && st.CLIVersion != s.Pods.Config().CLIVersion {
 			outdated++
 		}
 	}
 	s.Metrics.update(results, outdated)
 	s.warnPodless(states)
 	s.pruneBackoffs(ctx, states)
+}
+
+// pruneReported forgets the exits reported early (see reportExitEarly) of the pods gone: released
+// by Ensure to be replaced, or deleted by someone else, reportExit never saw them.
+func (s *NodeServer) pruneReported(reported []types.UID, states []mountpod.State) {
+	for _, uid := range reported {
+		if !slices.ContainsFunc(states, func(st mountpod.State) bool { return st.Pod != nil && st.Pod.UID == uid }) {
+			s.exitReported.Delete(uid)
+		}
+	}
+}
+
+// pruneBusy drops the busy marks past busyFor: a stage or unstage that returned Aborted and that
+// kubelet never called again (the pod deleted meanwhile, say).
+func (s *NodeServer) pruneBusy() {
+	s.busy.Range(func(volumeID, at any) bool {
+		if time.Since(at.(time.Time)) >= busyFor { //nolint:forcetypeassert // only times are stored
+			s.busy.CompareAndDelete(volumeID, at)
+		}
+
+		return true
+	})
+}
+
+// withPending adds to the mount pods of the node the volumes whose pod was released to be replaced
+// but not created again (see mountpod.Manager.Pending): the Secret made for the new pod is what is
+// left to create it from. It also returns the volumes that have both a pod and such Secrets, to
+// settle (see mountpod.Manager.Settle). Without the list, the pods alone are repaired.
+func (s *NodeServer) withPending(
+	ctx context.Context, states []mountpod.State,
+) ([]mountpod.State, map[string]bool) {
+	pending, err := s.Pods.Pending(ctx, s.NodeID, "")
+	if err != nil {
+		klog.Warningf("recovery: %v", err)
+
+		return states, nil
+	}
+	unsettled := map[string]bool{}
+	for _, p := range pending {
+		if slices.ContainsFunc(states, func(st mountpod.State) bool { return st.VolumeID == p.VolumeID }) {
+			unsettled[p.VolumeID] = true
+		} else {
+			states = append(states, p)
+		}
+	}
+
+	return states, unsettled
 }
 
 // pruneBackoffs drops the restart state, a give-up included, of the volumes gone from the node: no
@@ -152,7 +214,13 @@ func (s *NodeServer) pruneBackoffs(ctx context.Context, states []mountpod.State)
 			continue
 		}
 		func() {
-			defer s.locks.Lock(volumeID)()
+			ctx, cancel := context.WithTimeout(ctx, repairTimeout)
+			defer cancel()
+			unlock, err := s.locks.Lock(ctx, volumeID)
+			if err != nil {
+				return // busy: the next round
+			}
+			defer unlock()
 			if s.isBusy(volumeID) || s.kubeletStaged(staging) {
 				return
 			}
@@ -201,8 +269,17 @@ func (s *NodeServer) recoverVolume(
 	ctx context.Context, volumeID string, staged bool,
 ) (state string, retryAt time.Time, err error) {
 	st, err := s.Pods.Get(ctx, s.NodeID, volumeID)
-	if err != nil || st.Phase == mountpod.PhaseAbsent {
+	if err != nil {
 		return "", time.Time{}, err
+	}
+	if st.Phase == mountpod.PhaseAbsent {
+		// Released to be replaced, but the new pod was not created: the Secret made for it is left to
+		// rebuild it from, with the spec last asked for.
+		pending, err := s.Pods.Pending(ctx, s.NodeID, volumeID)
+		if err != nil || len(pending) == 0 {
+			return "", time.Time{}, err
+		}
+		st = pending[0]
 	}
 	infos, err := s.mountInfo()
 	if err != nil {
@@ -227,7 +304,7 @@ func (s *NodeServer) recoverVolume(
 		s.gaveUp.Delete(volumeID)
 
 		return stateReady, time.Time{}, s.rebind(infos, volumeID, st.StagingPath)
-	case mountpod.PhaseExited, mountpod.PhaseTerminating:
+	case mountpod.PhaseExited, mountpod.PhaseTerminating, mountpod.PhaseAbsent:
 		// Before Ensure releases it: its exit (lost writes, a failed start) is reported once.
 		s.reportExitEarly(ctx, st)
 		spec, err := s.Pods.SpecOf(ctx, st, s.Cache)
@@ -287,6 +364,8 @@ func (s *NodeServer) deleteOrphan(ctx context.Context, st mountpod.State) (strin
 		st.Phase, st.Name)
 	dst, err := s.Pods.Delete(ctx, s.NodeID, st.VolumeID)
 	if err != nil {
+		s.reportExitEarly(ctx, dst) // released already, maybe: see NodeUnstageVolume
+
 		return metricState(st.Phase), err
 	}
 	s.reportExit(ctx, dst)
@@ -353,7 +432,7 @@ func (s *NodeServer) unstack(mnt string) error {
 		if err != nil {
 			return err
 		}
-		mounted, corrupted, err := s.Mounter.State(mnt)
+		mounted, corrupted, err := s.mountState(mnt)
 		if err != nil || !mounted || !corrupted || layers(infos, mnt) <= 1 {
 			return err
 		}
@@ -399,8 +478,13 @@ func (s *NodeServer) publishedAt(volumeID string) ([]string, error) {
 	return s.binds(infos, volumeID), nil
 }
 
-// warnPodless logs the volumes still mounted on the node that have no mount pod: deleted by hand
-// with their finalizer removed. Nothing is left to recreate them from.
+// podlessWarnEvery spaces the warnings of warnPodless for one volume: the state lasts until the pods
+// using the volume go, and a line per round (RecoverInterval) would drown the log.
+const podlessWarnEvery = 30 * time.Minute
+
+// warnPodless logs the volumes still mounted on the node that have neither a mount pod nor a Secret
+// left by a replacement (see withPending): a pod deleted by hand with its finalizer removed. Nothing
+// is left to recreate them from.
 func (s *NodeServer) warnPodless(states []mountpod.State) {
 	infos, err := s.mountInfo()
 	if err != nil {
@@ -410,30 +494,47 @@ func (s *NodeServer) warnPodless(states []mountpod.State) {
 	for _, st := range states {
 		known[st.VolumeID] = true
 	}
-	warned := map[string]bool{}
+	podless := map[string]bool{}
 	for _, info := range infos {
 		id, ok := strings.CutPrefix(info.Source, "retyc://")
-		if !ok || known[id] || warned[id] || s.isBusy(id) {
+		if !ok || known[id] || podless[id] || s.isBusy(id) {
 			continue
 		}
-		warned[id] = true
+		podless[id] = true
+		at, warned := s.podlessWarned.Load(id)
+		if warned && time.Since(at.(time.Time)) < podlessWarnEvery { //nolint:forcetypeassert // only times stored
+			continue
+		}
+		s.podlessWarned.Store(id, time.Now())
 		klog.Warningf("recovery: volume %s is mounted at %s but has no mount pod on this node: reschedule the pods "+
 			"using it on this node", id, info.MountPoint)
 	}
+	s.podlessWarned.Range(func(id, _ any) bool {
+		if !podless[id.(string)] { //nolint:forcetypeassert // only volume IDs are stored
+			s.podlessWarned.Delete(id)
+		}
+
+		return true
+	})
 }
 
 // repairStaging remounts stagingPath if its mount is dead or gone (locked per volume). kubelet
 // only publishes a volume it staged, so an unmounted staging path is one a failed recovery left.
 func (s *NodeServer) repairStaging(ctx context.Context, volumeID, stagingPath string) error {
 	healthy := func() (bool, error) {
-		mounted, corrupted, err := s.Mounter.State(stagingPath)
+		mounted, corrupted, err := s.mountState(stagingPath)
 
 		return mounted && !corrupted, err
 	}
 	if ok, err := healthy(); err != nil || ok {
 		return err
 	}
-	defer s.locks.Lock(volumeID)()
+	unlock, err := s.locks.Lock(ctx, volumeID)
+	if err != nil {
+		return fmt.Errorf("staging mount %s is down and another operation on volume %s is under way: %w", stagingPath,
+			volumeID, err)
+	}
+	defer unlock()
 	if ok, err := healthy(); err != nil || ok {
 		return err // repaired by a concurrent call
 	}
@@ -442,8 +543,16 @@ func (s *NodeServer) repairStaging(ctx context.Context, volumeID, stagingPath st
 		return err
 	}
 	if st.Phase == mountpod.PhaseAbsent {
-		return fmt.Errorf("staging mount %s is down and volume %s has no mount pod on this node: reschedule the "+
-			"pods using it on this node", stagingPath, volumeID)
+		// Released to be replaced, its successor not created yet: recreated from the Secret made for it.
+		pending, err := s.Pods.Pending(ctx, s.NodeID, volumeID)
+		if err != nil {
+			return err
+		}
+		if len(pending) == 0 {
+			return fmt.Errorf("staging mount %s is down and volume %s has no mount pod on this node: reschedule the "+
+				"pods using it on this node", stagingPath, volumeID)
+		}
+		st = pending[0]
 	}
 	if st.StagingPath != stagingPath {
 		return fmt.Errorf("staging mount %s is down and the mount pod %s of volume %s mounts %q: reschedule the "+
@@ -452,9 +561,10 @@ func (s *NodeServer) repairStaging(ctx context.Context, volumeID, stagingPath st
 	if _, _, err := s.recoverVolume(ctx, volumeID, true); err != nil {
 		return err
 	}
-	if ok, err := healthy(); err != nil || !ok {
-		return fmt.Errorf("staging mount %s is still down (%v): its mount pod %s is being restarted", stagingPath, err,
-			st.Name)
+	if ok, err := healthy(); err != nil {
+		return fmt.Errorf("staging mount %s: %w: its mount pod %s is being restarted", stagingPath, err, st.Name)
+	} else if !ok {
+		return fmt.Errorf("staging mount %s is still down: its mount pod %s is being restarted", stagingPath, st.Name)
 	}
 
 	return nil
@@ -511,8 +621,20 @@ func deadTargets(
 // Prepare readies the host for a new mount pod (mountpod.Manager.Prepare): the staging path exists
 // with nothing mounted on it, a dead mount left by a former pod unmounted (a plain umount is enough
 // for a FUSE mount whose process is gone), and the spool is emptied and recreated 0700.
+//
+// A mount that still answers on the staging path is refused, and nothing is touched: its process
+// still runs, whatever the API says of its pod (one stuck terminating is taken as finished once its
+// kubelet stopped answering, see mountpod's stuckAfter). Unmounting it would cut it off from its
+// users, and emptying the spool would lose what it is still sending. The next try finds the mount
+// dead or gone once the process ended.
 func (s *NodeServer) Prepare(_ context.Context, spec *mountpod.Spec) error {
 	staging := spec.StagingPath
+	if mounted, corrupted, err := s.mountState(staging); err != nil {
+		return err
+	} else if mounted && !corrupted {
+		return fmt.Errorf("%s is still mounted and answers: the former mount process of volume %s still runs "+
+			"(its pod stuck terminating?); not replacing it before it ends", staging, spec.VolumeID)
+	}
 	if err := s.unmountAll(staging); err != nil {
 		return err
 	}
@@ -533,11 +655,19 @@ func (s *NodeServer) Prepare(_ context.Context, spec *mountpod.Spec) error {
 	return os.Chmod(spool, 0o700) //nolint:gosec // G302: a directory, owner-only whatever the umask
 }
 
+// MountAnswers reports whether the mount on stagingPath answers (mountpod.Manager.MountAnswers): a
+// mount process still running, whatever the API says of its pod.
+func (s *NodeServer) MountAnswers(_ context.Context, stagingPath string) (bool, error) {
+	mounted, corrupted, err := s.mountState(stagingPath)
+
+	return mounted && !corrupted, err
+}
+
 // unmountAll unmounts every layer mounted on mnt, detaching the ones a plain unmount refuses, and
 // fails when mnt is still mounted after maxMountLayers of them.
 func (s *NodeServer) unmountAll(mnt string) error {
 	for range maxMountLayers {
-		mounted, _, err := s.Mounter.State(mnt)
+		mounted, _, err := s.mountState(mnt)
 		if err != nil {
 			return err
 		}
@@ -552,8 +682,10 @@ func (s *NodeServer) unmountAll(mnt string) error {
 			}
 		}
 	}
-	if mounted, _, err := s.Mounter.State(mnt); err != nil || mounted {
-		return fmt.Errorf("%s is still mounted after %d unmounts (%v)", mnt, maxMountLayers, err)
+	if mounted, _, err := s.mountState(mnt); err != nil {
+		return err
+	} else if mounted {
+		return fmt.Errorf("%s is still mounted after %d unmounts", mnt, maxMountLayers)
 	}
 
 	return nil

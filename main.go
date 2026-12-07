@@ -8,7 +8,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -28,6 +30,8 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
+
+	"github.com/retyc/retyc-cli/core/service"
 
 	"github.com/retyc/retycfs-k8s-csi/internal/driver"
 	"github.com/retyc/retycfs-k8s-csi/internal/enroller"
@@ -57,8 +61,8 @@ func main() {
 		clusterName = flag.String("cluster-name", enroller.DefaultClusterName,
 			"prefix of the machines' default display name, \"<cluster name>/<namespace>\" (enroller mode only)")
 		maxEnrollments = flag.Int("max-enrollments", enroller.DefaultMaxEnrollments,
-			"enrollments run at once, each one lives until its request is answered; the others "+
-				"wait (enroller mode only)")
+			"enrollment requests awaiting approval that the enroller polls the Retyc API for at once, "+
+				"each one until it is answered or expires; the others wait (enroller mode only, at least 1)")
 	)
 	klog.InitFlags(nil)
 	flag.Parse()
@@ -70,7 +74,10 @@ func main() {
 		maxEnrollments: *maxEnrollments,
 	}
 	if err := run(opts); err != nil {
-		klog.Fatal(err)
+		// Not klog.Fatal: it dumps the stacks of every goroutine, which buries a configuration error.
+		klog.Error(err)
+		klog.Flush()
+		os.Exit(1)
 	}
 }
 
@@ -106,16 +113,7 @@ func run(o options) error {
 		recoverPods func(context.Context)
 		watchPods   func(context.Context, time.Duration)
 	)
-	registry := prometheus.NewRegistry()
-	registry.MustRegister(
-		collectors.NewGoCollector(),
-		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-			Name:        "retycfs_csi_build_info",
-			Help:        "Constant 1, labeled with the driver version and the plugin mode.",
-			ConstLabels: prometheus.Labels{"version": driver.DriverVersion, "mode": o.mode},
-		}, func() float64 { return 1 }),
-	)
+	registry := newRegistry(o.mode)
 	// The cluster-wide default identity is the driver's Secret mounted in o.identityDir, read at
 	// each use: it may be absent or awaiting approval at start. Tenants' identities arrive per
 	// request through CSI secrets.
@@ -129,7 +127,7 @@ func run(o options) error {
 		if err != nil {
 			return err
 		}
-		kube, err := inClusterClient()
+		kube, _, err := inClusterClients()
 		if err != nil {
 			return err
 		}
@@ -140,10 +138,12 @@ func run(o options) error {
 		defer flushEvents()
 		defer controller.Wait()
 	case "node":
-		node, err := nodeServer(o)
+		node, flushEvents, err := nodeServer(o)
 		if err != nil {
 			return err
 		}
+		// After the gRPC server stops: the Events of its last calls.
+		defer flushEvents()
 		registry.MustRegister(node.Metrics.Collectors()...)
 		recoverPods, watchPods = node.Recover, node.Watch
 		// /readyz depends on no mount pod: the node plugin serves even when a volume cannot mount.
@@ -161,7 +161,7 @@ func run(o options) error {
 			MaxRequestsInFlight: 2,
 		})
 		go func() {
-			if err := health.ListenAndServe(ctx, o.httpEndpoint, health.Handler(nil, metrics)); err != nil {
+			if err := health.ListenAndServe(ctx, o.httpEndpoint, health.Handler(metrics)); err != nil {
 				klog.Errorf("HTTP endpoints: %v", err)
 			}
 		}()
@@ -193,8 +193,8 @@ func run(o options) error {
 }
 
 // nodeServer builds the node plugin: its mount pods manager from --mount-config, the node name and
-// the driver namespace from the downward API.
-func nodeServer(o options) (*driver.NodeServer, error) {
+// the driver namespace from the downward API. The function returned flushes its Events.
+func nodeServer(o options) (*driver.NodeServer, func(), error) {
 	nodeID := o.nodeID
 	for _, v := range []string{"NODE_ID", "NODE_NAME"} { // the downward API's spec.nodeName
 		if nodeID == "" {
@@ -204,37 +204,29 @@ func nodeServer(o options) (*driver.NodeServer, error) {
 	if nodeID == "" {
 		hostname, err := os.Hostname()
 		if err != nil {
-			return nil, fmt.Errorf("determining node ID: %w", err)
+			return nil, nil, fmt.Errorf("determining node ID: %w", err)
 		}
 		nodeID = hostname
 	}
 	namespace, err := driverNamespace(o)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cfg, cache, err := mountpod.LoadConfig(o.mountConfig)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cfg.Namespace = namespace
 	// From a Secret, since a Redis URL usually holds a password.
 	if url := os.Getenv("RETYC_CACHE_REDIS_URL"); url != "" {
 		cache.RedisURL = url
 	}
-	config, err := rest.InClusterConfig()
+	kube, dyn, err := inClusterClients()
 	if err != nil {
-		return nil, fmt.Errorf("loading the in-cluster Kubernetes config: %w", err)
-	}
-	kube, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		return nil, fmt.Errorf("creating the Kubernetes client: %w", err)
-	}
-	dyn, err := dynamic.NewForConfig(config)
-	if err != nil {
-		return nil, fmt.Errorf("creating the dynamic Kubernetes client: %w", err)
+		return nil, nil, err
 	}
 	pods := mountpod.New(kube, cfg)
-	events, _ := eventRecorder(kube, driver.DriverName+"-node", nodeID)
+	events, flushEvents := eventRecorder(kube, driver.DriverName+"-node", nodeID)
 	node := &driver.NodeServer{
 		NodeID:      nodeID,
 		Mounter:     mount.New(),
@@ -247,10 +239,11 @@ func nodeServer(o options) (*driver.NodeServer, error) {
 		Metrics:     driver.NewNodeMetrics(),
 	}
 	pods.Prepare = node.Prepare
+	pods.MountAnswers = node.MountAnswers
 	pods.MachineAccepted = node.MachineAccepted
 	klog.Infof("node %s: mount pods in namespace %s, image %s", nodeID, namespace, pods.Config().Image)
 
-	return node, nil
+	return node, flushEvents, nil
 }
 
 // driverNamespace is --namespace, or the pod's from the downward API.
@@ -269,21 +262,16 @@ func driverNamespace(o options) (string, error) {
 // runEnroller runs the enroller of the RetycIdentities until ctx is done, with /healthz and
 // /metrics. A single replica: it has no leader election.
 func runEnroller(ctx context.Context, o options) error {
+	if err := checkEnrollerOptions(o); err != nil {
+		return err
+	}
 	namespace, err := driverNamespace(o)
 	if err != nil {
 		return err
 	}
-	config, err := rest.InClusterConfig()
+	kube, dyn, err := inClusterClients()
 	if err != nil {
-		return fmt.Errorf("loading the in-cluster Kubernetes config: %w", err)
-	}
-	kube, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		return fmt.Errorf("creating the Kubernetes client: %w", err)
-	}
-	dyn, err := dynamic.NewForConfig(config)
-	if err != nil {
-		return fmt.Errorf("creating the dynamic Kubernetes client: %w", err)
+		return err
 	}
 	retyc, err := newRetycClient()
 	if err != nil {
@@ -303,11 +291,10 @@ func runEnroller(ctx context.Context, o options) error {
 		MaxEnrollments:        o.maxEnrollments,
 	}
 	if o.httpEndpoint != "" {
-		registry := prometheus.NewRegistry()
-		registry.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
-		metrics := promhttp.HandlerFor(registry, promhttp.HandlerOpts{ErrorLog: klogPrinter{}, MaxRequestsInFlight: 2})
+		metrics := promhttp.HandlerFor(newRegistry(o.mode),
+			promhttp.HandlerOpts{ErrorLog: klogPrinter{}, MaxRequestsInFlight: 2})
 		go func() {
-			if err := health.ListenAndServe(ctx, o.httpEndpoint, health.Handler(nil, metrics)); err != nil {
+			if err := health.ListenAndServe(ctx, o.httpEndpoint, health.Handler(metrics)); err != nil {
 				klog.Errorf("HTTP endpoints: %v", err)
 			}
 		}()
@@ -316,6 +303,37 @@ func runEnroller(ctx context.Context, o options) error {
 		o.clusterName)
 
 	return e.Run(ctx)
+}
+
+// newRegistry returns the metrics every component serves: the Go runtime's, the process's and
+// retycfs_csi_build_info, labeled with the plugin mode.
+func newRegistry(mode string) *prometheus.Registry {
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name:        "retycfs_csi_build_info",
+			Help:        "Constant 1, labeled with the driver version and the plugin mode.",
+			ConstLabels: prometheus.Labels{"version": driver.DriverVersion, "mode": mode},
+		}, func() float64 { return 1 }),
+	)
+
+	return registry
+}
+
+// checkEnrollerOptions refuses the enroller's flags that would otherwise be replaced in silence or
+// fail every enrollment.
+func checkEnrollerOptions(o options) error {
+	if o.maxEnrollments < 1 {
+		return fmt.Errorf("--max-enrollments must be at least 1, got %d", o.maxEnrollments)
+	}
+	// Otherwise every RetycIdentity without spec.organizationID would be Rejected, one by one.
+	if o.defaultOrg != "" && !service.IsUUID(o.defaultOrg) {
+		return fmt.Errorf("--default-organization-id must be an organization UUID, got %q", o.defaultOrg)
+	}
+
+	return nil
 }
 
 // eventRecorder records events as component (on host, "" for none) through the API server.
@@ -328,20 +346,68 @@ func eventRecorder(kube kubernetes.Interface, component, host string) (record.Ev
 		broadcaster.Shutdown
 }
 
-// inClusterClient builds a Kubernetes client from the pod's service account. The controller reads
-// the claims it provisions volumes for (their annotations); the node plugin reads the claims it
-// stages and manages the mount pods.
-func inClusterClient() (kubernetes.Interface, error) {
+// kubeRequestTimeout bounds a request to the API server, but a watch.
+const kubeRequestTimeout = 30 * time.Second
+
+// inClusterClients builds the Kubernetes clients of a component from the pod's service account:
+// the controller reads the claims and StorageClasses it provisions volumes for, the node plugin
+// the claims it stages and the mount pods it manages, the enroller the RetycIdentities and their
+// Secrets. Every request but a watch is bounded by kubeRequestTimeout (see timeoutTransport).
+func inClusterClients() (kubernetes.Interface, dynamic.Interface, error) {
 	config, err := rest.InClusterConfig()
 	if err != nil {
-		return nil, fmt.Errorf("loading the in-cluster Kubernetes config: %w", err)
+		return nil, nil, fmt.Errorf("loading the in-cluster Kubernetes config: %w", err)
 	}
-	client, err := kubernetes.NewForConfig(config)
+	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return &timeoutTransport{base: rt, timeout: kubeRequestTimeout}
+	})
+	kube, err := kubernetes.NewForConfig(config)
 	if err != nil {
-		return nil, fmt.Errorf("creating the Kubernetes client: %w", err)
+		return nil, nil, fmt.Errorf("creating the Kubernetes client: %w", err)
+	}
+	dyn, err := dynamic.NewForConfig(config)
+	if err != nil {
+		return nil, nil, fmt.Errorf("creating the dynamic Kubernetes client: %w", err)
 	}
 
-	return client, nil
+	return kube, dyn, nil
+}
+
+// timeoutTransport bounds each request but a watch by timeout, its body read included. Not
+// rest.Config.Timeout: client-go makes it the http.Client's timeout, which cuts the informers'
+// watches too, every timeout, each one then listed or watched again.
+type timeoutTransport struct {
+	base    http.RoundTripper
+	timeout time.Duration
+}
+
+func (t *timeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if w := req.URL.Query().Get("watch"); w == "true" || w == "1" {
+		return t.base.RoundTrip(req)
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), t.timeout)
+	resp, err := t.base.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		cancel()
+
+		return nil, err
+	}
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+
+	return resp, nil
+}
+
+// cancelOnClose ends the context of a request once its response body is closed.
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.cancel()
+
+	return err
 }
 
 // klogPrinter logs the errors promhttp continues past (a family dropped as inconsistent) as warnings.

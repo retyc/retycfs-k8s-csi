@@ -18,6 +18,10 @@ type Mounter struct {
 	iface mountutils.Interface
 	// detach replaces Detach in unmount (tests); nil means Detach.
 	detach func(target string) error
+	// mountSys and unmountSys replace the mount(2) and umount2(2) of Rebind (tests); nil means the
+	// syscalls.
+	mountSys   func(source, target, fstype string, flags uintptr, data string) error
+	unmountSys func(target string, flags int) error
 }
 
 // New returns a Mounter backed by the real `mount`/`umount` binaries on PATH.

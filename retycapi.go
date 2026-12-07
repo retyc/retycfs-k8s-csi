@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"runtime/debug"
 	"strconv"
@@ -29,7 +30,9 @@ const (
 	defaultAPIBaseURL   = "https://api.retyc.com"
 	// retycCallTimeout bounds every call to the API but the enrollments.
 	retycCallTimeout = 60 * time.Second
-	// The bounds retyc-cli accepts for api.retry.* (core/config).
+	// The bounds retyc-cli accepts for api.retry.* (core/config). A RETYC_API_RETRY_MAX_WAIT past
+	// retycCallTimeout only acts on the enrollments, which no timeout bounds: the other calls give
+	// up at the timeout, waiting or not.
 	maxRetryAttempts = 100
 	maxRetryMaxWait  = 10 * time.Minute
 )
@@ -44,6 +47,12 @@ func newRetycClient() (*retycclient.Client, error) {
 	}
 	if v := os.Getenv(envAPIBaseURL); v != "" {
 		opts.BaseURL = v
+	}
+	// Only a development build with RETYC_INSECURE sends plain HTTP: refused here rather than at
+	// each call (ErrPlainHTTP).
+	if u, err := url.Parse(opts.BaseURL); err == nil && u.Scheme == "http" && !opts.Insecure {
+		return nil, fmt.Errorf("%s %q: plain http is only allowed by a development build with RETYC_INSECURE=true",
+			envAPIBaseURL, opts.BaseURL)
 	}
 	if v := os.Getenv(envRetryMaxWait); v != "" {
 		d, err := time.ParseDuration(v)
@@ -68,15 +77,17 @@ func newRetycClient() (*retycclient.Client, error) {
 	return retycclient.New(opts)
 }
 
-// recoverUnary turns a panic of a CSI call into an Internal error: the Retyc library now runs in
-// the driver's process, where a panic used to end a subprocess only.
+// recoverUnary turns a panic of a CSI call into an Internal error: the Retyc library runs in the
+// driver's process, which a panic would otherwise end, every volume's call with it.
 func recoverUnary(
 	ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler,
 ) (resp any, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			klog.Errorf("%s panicked: %v\n%s", info.FullMethod, r, debug.Stack())
-			err = status.Errorf(codes.Internal, "%s: internal error: %v", info.FullMethod, r)
+			// The detail stays in the log: the status ends up in the Events of the claims and pods,
+			// which their namespace's users read.
+			err = status.Errorf(codes.Internal, "%s: internal error, see the driver's log", info.FullMethod)
 		}
 	}()
 

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
@@ -38,9 +39,42 @@ type fakeMounter struct {
 	mounts []mountutils.MountInfo
 	dead   map[string]bool
 	minor  int
+	// beforeBind runs at the start of BindMount, without the lock: the mount process dying then.
+	beforeBind func()
+	// hung makes State block on a mount point until the channel is closed: a FUSE process that hangs.
+	hung map[string]chan struct{}
+	// stats counts the calls of State by mount point.
+	stats map[string]int
 }
 
-func newFakeMounter() *fakeMounter { return &fakeMounter{dead: map[string]bool{}, minor: 100} }
+func newFakeMounter() *fakeMounter {
+	return &fakeMounter{dead: map[string]bool{}, minor: 100, hung: map[string]chan struct{}{}, stats: map[string]int{}}
+}
+
+// hang makes the mount on path hang until the returned function is called.
+func (f *fakeMounter) hang(path string) func() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ch := make(chan struct{})
+	f.hung[path] = ch
+	var once sync.Once
+
+	return func() {
+		once.Do(func() {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			delete(f.hung, path)
+			close(ch)
+		})
+	}
+}
+
+func (f *fakeMounter) statCount(path string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.stats[path]
+}
 
 // fuse mounts a new FUSE filesystem of volumeID on path and returns its device.
 func (f *fakeMounter) fuse(path, volumeID string) string {
@@ -76,7 +110,8 @@ func (f *fakeMounter) list() ([]mountutils.MountInfo, error) {
 func (f *fakeMounter) bind(source, target string, readonly bool) error {
 	src, ok := topMount(f.mounts, source)
 	if !ok {
-		return fmt.Errorf("bind %s: source not mounted", source)
+		// The bare directory, on the host's filesystem.
+		src = mountutils.MountInfo{Major: 8, Minor: 1, Root: source, Source: "/dev/sda1"}
 	}
 	src.MountPoint, src.MountOptions = target, []string{"rw"}
 	if readonly {
@@ -88,6 +123,9 @@ func (f *fakeMounter) bind(source, target string, readonly bool) error {
 }
 
 func (f *fakeMounter) BindMount(source, target string, readonly bool) error {
+	if f.beforeBind != nil {
+		f.beforeBind()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if top, ok := topMount(f.mounts, target); ok {
@@ -137,6 +175,12 @@ func (f *fakeMounter) Detach(target string) error { return f.Unmount(target) }
 
 func (f *fakeMounter) State(target string) (mounted, corrupted bool, err error) {
 	f.mu.Lock()
+	f.stats[target]++
+	if ch, ok := f.hung[target]; ok {
+		f.mu.Unlock()
+		<-ch
+		f.mu.Lock()
+	}
 	defer f.mu.Unlock()
 	top, ok := topMount(f.mounts, target)
 
@@ -202,7 +246,8 @@ func newNodeEnv(t *testing.T) *nodeEnv {
 func newNodeEnvWith(t *testing.T, configure func(*mountpod.Config)) *nodeEnv {
 	t.Helper()
 	e := &nodeEnv{
-		t: t, kube: fake.NewClientset(), mnt: newFakeMounter(), events: record.NewFakeRecorder(100),
+		t: t, kube: fake.NewClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: testNode, UID: "node-uid"}}),
+		mnt: newFakeMounter(), events: record.NewFakeRecorder(100),
 		now: time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC), readyCode: http.StatusOK,
 	}
 	uids := 0
@@ -248,6 +293,7 @@ func newNodeEnvWith(t *testing.T, configure func(*mountpod.Config)) *nodeEnv {
 		MountInfo:   e.mnt.list, Metrics: NewNodeMetrics(),
 	}
 	pods.Prepare = e.s.Prepare
+	pods.MountAnswers = e.s.MountAnswers
 	pods.MachineAccepted = e.s.MachineAccepted
 
 	return e
@@ -285,6 +331,14 @@ func (e *nodeEnv) claim(annotations map[string]string) {
 	}
 	if _, err := e.kube.CoreV1().PersistentVolumeClaims("team").Create(ctx, pvc, metav1.CreateOptions{}); err != nil {
 		e.t.Fatal(err)
+	}
+}
+
+// mountCapability is the capability kubelet sends for a filesystem volume.
+func mountCapability() *csi.VolumeCapability {
+	return &csi.VolumeCapability{
+		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
 	}
 }
 
@@ -436,6 +490,14 @@ func (e *nodeEnv) exitWith(code int32, reason, message string) {
 		ExitCode: code, Message: message, Reason: reason,
 		StartedAt: metav1.Time{Time: e.clock().Add(-time.Second)}, FinishedAt: metav1.Time{Time: e.clock()},
 	}}, phase)
+	// The process is gone: it unmounted the staging path on a clean exit, its mount is dead otherwise.
+	if top, ok := e.mnt.top(e.staging); ok && top.Source == mountSource(testVolume) {
+		if code == 0 {
+			_ = e.mnt.Unmount(e.staging)
+		} else {
+			e.mnt.kill(device(top))
+		}
+	}
 }
 
 // stageReady stages the volume until it is mounted, and returns the device of its mount.
@@ -456,6 +518,7 @@ func (e *nodeEnv) publish(target string) {
 	e.t.Helper()
 	_, err := e.s.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
 		VolumeId: testVolume, StagingTargetPath: e.staging, TargetPath: target,
+		VolumeCapability: mountCapability(),
 	})
 	if err != nil {
 		e.t.Fatalf("publish: %v", err)
@@ -515,6 +578,55 @@ func TestNodeStageCapsResources(t *testing.T) {
 		t.Fatalf("resources = %v", r)
 	}
 	if !e.hasEvent(reasonCapped, "memory request 60Gi lowered to 4Gi, memory limit 60Gi lowered to 8Gi") {
+		t.Fatalf("events = %q", e.eventList())
+	}
+}
+
+// A memory request asked above the default limit, without a limit of its own: the pod gets the
+// limit as its request (the API server would refuse it otherwise), and the claim an event.
+func TestNodeStageRequestAboveLimit(t *testing.T) {
+	e := newNodeEnv(t)
+	e.claim(map[string]string{AnnotationUID: "1000", AnnotationMountMemoryRequest: "1Gi"})
+	if c := e.stage(e.stageRequest(nil)); c != codes.Aborted {
+		t.Fatalf("stage = %v, want Aborted (pod starting)", c)
+	}
+	limits := e.s.Pods.Config().Resources.Limits
+	limit := limits.Memory().String()
+	if r := e.pod().Spec.Containers[0].Resources; r.Requests.Memory().String() != limit {
+		t.Fatalf("resources = %v, want the memory request at the limit %s", r, limit)
+	}
+	if !e.hasEvent(reasonCapped, "memory request 1Gi lowered to its limit "+limit) {
+		t.Fatalf("events = %q", e.eventList())
+	}
+	// Reported once, not at each of kubelet's retries; again when the ask changes.
+	if c := e.stage(e.stageRequest(nil)); c != codes.Aborted {
+		t.Fatalf("stage again = %v, want Aborted (pod starting)", c)
+	}
+	if e.hasEvent(reasonCapped, "") {
+		t.Fatal("MountResourcesCapped reported again by a retry of the stage")
+	}
+	e.claim(map[string]string{AnnotationUID: "1000", AnnotationMountMemoryRequest: "2Gi"})
+	e.stage(e.stageRequest(nil))
+	if !e.hasEvent(reasonCapped, "memory request 2Gi") {
+		t.Fatal("a new ask above the limit is not reported")
+	}
+}
+
+// A claim already provisioned whose request is above the limit it gives too (annotations changed
+// since CreateVolume, or a static PV): the stage lowers the request to that limit, not refuses it.
+func TestNodeStageRequestAboveOwnLimit(t *testing.T) {
+	e := newNodeEnv(t)
+	e.claim(map[string]string{
+		AnnotationUID: "1000", AnnotationMountMemoryRequest: "1Gi", AnnotationMountMemoryLimit: "512Mi",
+	})
+	if c := e.stage(e.stageRequest(nil)); c != codes.Aborted {
+		t.Fatalf("stage = %v, want Aborted (pod starting)", c)
+	}
+	if r := e.pod().Spec.Containers[0].Resources; r.Requests.Memory().String() != "512Mi" ||
+		r.Limits.Memory().String() != "512Mi" {
+		t.Fatalf("resources = %v, want the memory request at its limit 512Mi", r)
+	}
+	if !e.hasEvent(reasonCapped, "memory request 1Gi lowered to its limit 512Mi") {
 		t.Fatalf("events = %q", e.eventList())
 	}
 }
@@ -739,6 +851,58 @@ func TestNodeUnstage(t *testing.T) {
 	}
 }
 
+// The pod is released, but its Secrets cannot be deleted (the API fails): the unstage is retried,
+// and the exit, which the next call no longer sees (the pod is gone), is reported at once, once.
+func TestNodeUnstageReportsExitOnError(t *testing.T) {
+	e := newNodeEnv(t)
+	e.claim(map[string]string{AnnotationUID: "1000"})
+	e.stageReady()
+	if c, _ := e.unstage(); c != codes.Aborted {
+		t.Fatalf("unstage = %v, want Aborted while draining", c)
+	}
+	e.exit(75, "Error: 2 files being written were not sent before the filesystem was unmounted")
+	failing := true
+	e.kube.PrependReactor("list", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if failing {
+			return true, nil, errors.New("connection refused")
+		}
+
+		return false, nil, nil
+	})
+	if c, _ := e.unstage(); c != codes.Unavailable {
+		t.Fatalf("unstage with the API failing = %v, want Unavailable", c)
+	}
+	if !e.podGone() {
+		t.Fatal("the pod was not released")
+	}
+	failing = false
+	if c, err := e.unstage(); c != codes.OK {
+		t.Fatalf("unstage again = %v (%v)", c, err)
+	}
+	if n := strings.Count(strings.Join(e.eventList(), "\n"), reasonWritesLost); n != 1 {
+		t.Fatalf("%d WritesLost events, want 1", n)
+	}
+}
+
+// The messages of a dead mount say what is known, without "<nil>" or empty fields: the output of a
+// pod already gone comes from the backoff.
+func TestDeadMountMessages(t *testing.T) {
+	e := newNodeEnv(t)
+	err := e.s.checkReady(context.Background(), mountpod.State{
+		Name: "retycfs-mount-x", Phase: mountpod.PhaseAbsent,
+		Backoff: mountpod.Backoff{LastExitCode: 1, LastExitMessage: "Error: redis unreachable\n", ConsecutiveFailures: 2},
+	})
+	want := "exited (code 1: Error: redis unreachable), 2 failures"
+	if msg := status.Convert(err).Message(); !strings.Contains(msg, want) {
+		t.Errorf("checkReady of an absent pod = %q", msg)
+	}
+	e.mnt.kill(e.mnt.fuse(e.staging, testVolume))
+	if msg := status.Convert(e.s.checkStaged(testVolume, e.staging)).Message(); strings.Contains(msg, "<nil>") ||
+		!strings.Contains(msg, "transport endpoint is not connected") {
+		t.Errorf("checkStaged of a dead mount = %q", msg)
+	}
+}
+
 func TestNodeUnstageCleanExit(t *testing.T) {
 	e := newNodeEnv(t)
 	e.claim(map[string]string{AnnotationUID: "1000"})
@@ -853,6 +1017,44 @@ func TestNodeGetVolumeStats(t *testing.T) {
 	})
 	if status.Code(err) != codes.NotFound {
 		t.Fatalf("stats of an unmounted path = %v, want NotFound", err)
+	}
+}
+
+// A FUSE filesystem may report more free than total: used is 0, not a wrapped count.
+func TestVolumeUsageFreeAboveTotal(t *testing.T) {
+	usage := volumeUsage(&unix.Statfs_t{Bsize: 4096, Blocks: 10, Bfree: 12, Bavail: 12, Files: 5, Ffree: 1 << 40})
+	if usage[0].GetUsed() != 0 || usage[1].GetUsed() != 0 {
+		t.Fatalf("usage = %v, want nothing used", usage)
+	}
+	usage = volumeUsage(&unix.Statfs_t{Bsize: 4096, Blocks: 10, Bfree: 4, Files: 5, Ffree: 2})
+	if usage[0].GetUsed() != 6*4096 || usage[1].GetUsed() != 3 {
+		t.Fatalf("usage = %v", usage)
+	}
+}
+
+// The publish calls are checked as the CSI spec says: a block capability, a missing capability,
+// an unpublish without the volume ID are refused.
+func TestNodePublishArguments(t *testing.T) {
+	e := newNodeEnv(t)
+	_, err := e.s.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+		VolumeId: testVolume, StagingTargetPath: e.staging, TargetPath: e.target,
+		VolumeCapability: &csi.VolumeCapability{
+			AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+		},
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("publish of a block volume = %v, want InvalidArgument", err)
+	}
+	_, err = e.s.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+		VolumeId: testVolume, StagingTargetPath: e.staging, TargetPath: e.target,
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("publish without capability = %v, want InvalidArgument", err)
+	}
+	_, err = e.s.NodeUnpublishVolume(context.Background(), &csi.NodeUnpublishVolumeRequest{TargetPath: e.target})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("unpublish without volume ID = %v, want InvalidArgument", err)
 	}
 }
 
@@ -1120,8 +1322,8 @@ func TestReportExitOOMKilled(t *testing.T) {
 				strings.Contains(evs, reasonMountFailed) {
 				t.Fatalf("events = %q, want MountOOMKilled: %v", evs, tc.want)
 			}
-			if tc.want && !strings.Contains(evs, "512Mi") {
-				t.Fatalf("events = %q, want the limit 512Mi", evs)
+			if tc.want && !strings.Contains(evs, "384Mi") {
+				t.Fatalf("events = %q, want the limit 384Mi", evs)
 			}
 		})
 	}

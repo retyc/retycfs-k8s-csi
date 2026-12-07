@@ -1,10 +1,10 @@
 // Package health serves the HTTP liveness/readiness endpoints of the driver, and its /metrics.
 //
-// The two endpoints deliberately mean different things. /healthz only says "the process is up
-// and serving"; it backs the kubelet livenessProbe, and a failure there restarts the container.
-// On the node plugin, liveness must never trip on a transient condition. /readyz backs the
-// readinessProbe and runs the mode's Checker when there is one; the driver has none today (the
-// identities show on their RetycIdentity, so that `helm install --wait` never waits for an approval).
+// /healthz and /readyz both answer 200 as soon as the process serves HTTP; neither runs a check.
+// /healthz backs the kubelet livenessProbe, and a failure there restarts the container, so it
+// must never trip on a transient condition. /readyz backs the readinessProbe; it depends on
+// nothing mode-specific (the identities show on their RetycIdentity, so that `helm install
+// --wait` never waits for an approval).
 package health
 
 import (
@@ -18,38 +18,17 @@ import (
 	"k8s.io/klog/v2"
 )
 
-// Checker reports why the plugin is not ready, or nil when it is.
-type Checker func(ctx context.Context) error
-
-// checkTimeout bounds a single /readyz evaluation so a hung dependency cannot pin the probe.
-const checkTimeout = 5 * time.Second
-
 // Handler returns the HTTP mux serving /healthz, /readyz and, when metrics is not nil, /metrics.
-// ready may be nil, in which case /readyz always succeeds (there is nothing mode-specific to
-// check).
-func Handler(ready Checker, metrics http.Handler) http.Handler {
+func Handler(metrics http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	if metrics != nil {
 		mux.Handle("/metrics", metrics)
 	}
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+	ok := func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "ok")
-	})
-	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
-		if ready != nil {
-			ctx, cancel := context.WithTimeout(r.Context(), checkTimeout)
-			defer cancel()
-			if err := ready(ctx); err != nil {
-				// kubelet's event only carries the status code; the reason has to be somewhere
-				// `kubectl logs` shows it. One line per failed probe, i.e. only while broken.
-				klog.Warningf("/readyz: not ready: %v", err)
-				http.Error(w, "not ready: "+err.Error(), http.StatusServiceUnavailable)
-
-				return
-			}
-		}
-		fmt.Fprintln(w, "ok")
-	})
+	}
+	mux.HandleFunc("/healthz", ok)
+	mux.HandleFunc("/readyz", ok)
 
 	return mux
 }
