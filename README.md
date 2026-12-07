@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/retyc/retycfs-k8s-csi/actions/workflows/main.yml"><img src="https://github.com/retyc/retycfs-k8s-csi/actions/workflows/main.yml/badge.svg" alt="CI" /></a>
   <a href="https://kubernetes-csi.github.io/docs/"><img src="https://img.shields.io/badge/CSI-1.11-326ce5.svg" alt="CSI 1.11" /></a>
-  <a href="go.mod"><img src="https://img.shields.io/badge/go-1.26-00ADD8.svg" alt="Go 1.26" /></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/go-1.27-00ADD8.svg" alt="Go 1.27" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
