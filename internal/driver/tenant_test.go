@@ -170,6 +170,45 @@ func TestStageDefaultIdentityAllPVs(t *testing.T) {
 	}
 }
 
+// The PVs are listed page by page, and a tenant PV on a later page is still found.
+func TestStageDefaultIdentityPagedPVs(t *testing.T) {
+	e := newNodeEnv(t)
+	tenantPV := func() *corev1.PersistentVolume {
+		e.addPV("retycfs-tenant", true, false)
+		pv, err := e.kube.CoreV1().PersistentVolumes().Get(context.Background(), "pv-static", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return pv
+	}()
+	other := corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "other"}}
+	var pages []string
+	e.kube.PrependReactor("list", "persistentvolumes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		opts := a.(k8stesting.ListActionImpl).GetListOptions()
+		if opts.Limit <= 0 || opts.Limit > pvListPageSize {
+			return true, nil, errors.New("unbounded listing")
+		}
+		pages = append(pages, opts.Continue)
+		if opts.Continue == "" {
+			return true, &corev1.PersistentVolumeList{
+				ListMeta: metav1.ListMeta{Continue: "page-2"}, Items: []corev1.PersistentVolume{other},
+			}, nil
+		}
+
+		return true, &corev1.PersistentVolumeList{Items: []corev1.PersistentVolume{*tenantPV}}, nil
+	})
+	req := e.stageRequest(nil)
+	req.VolumeContext = map[string]string{AnnotationUID: "1000"}
+	_, err := e.s.NodeStageVolume(context.Background(), req)
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "tenant class") {
+		t.Fatalf("stage = %v, want FailedPrecondition for the tenant PV of the second page (pages %q)", err, pages)
+	}
+	if len(pages) != 2 || pages[1] != "page-2" {
+		t.Fatalf("pages = %q", pages)
+	}
+}
+
 // The claim a volume context names must be the one bound to the volume's PV: a static PV written
 // for a claim of one namespace and bound by a claim of another is not mounted with the settings and
 // the identity of the former.
@@ -288,7 +327,8 @@ func TestPublishSharedMount(t *testing.T) {
 			publish := func(name, namespace string) error {
 				_, err := e.s.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
 					VolumeId: testVolume, StagingTargetPath: e.staging, TargetPath: e.target,
-					VolumeContext: map[string]string{volumeContextPVCName: name, volumeContextNamespace: namespace},
+					VolumeCapability: mountCapability(),
+					VolumeContext:    map[string]string{volumeContextPVCName: name, volumeContextNamespace: namespace},
 				})
 
 				return err

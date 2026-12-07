@@ -7,7 +7,7 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
-# -- Pull secrets for the driver image, applied to both the controller and the node plugin (the
+# -- Pull secrets for the driver image, applied to the controller, the node plugin and the enroller (the
 # sidecar images are public). Only needed for a private mirror of the image.
 imagePullSecrets: []
 
@@ -134,16 +134,17 @@ serviceAccount:
 #           ports: [{protocol: TCP, port: 443}]
 extraObjects: []
 
-# -- Port of the driver's /healthz, /readyz and /metrics endpoints, in both components.
+# -- Port of the driver's /healthz, /readyz and /metrics endpoints, in the controller, the node
+# plugin and the enroller.
 healthPort: 9808
 
 metrics:
-  # Both components serve Prometheus metrics on `healthPort` (container port `health`), always, and
+  # The controller, the node plugin and the enroller serve Prometheus metrics on `healthPort` (container port `health`), always, and
   # every mount pod on port 9567 (container port `metrics`: the CLI's RetycFS, cache and Go metrics).
   # See doc/configuration.md.
   podMonitor:
-    # -- Create two Prometheus Operator PodMonitors, one for both driver components and one for the
-    # mount pods (needs the monitoring.coreos.com CRDs). The settings below apply to both.
+    # -- Create two Prometheus Operator PodMonitors, one for the three driver components and one for
+    # the mount pods (needs the monitoring.coreos.com CRDs). The settings below apply to both.
     enabled: false
     # -- Namespace of the PodMonitor; defaults to the release namespace.
     namespace: ""
@@ -178,7 +179,8 @@ probes:
 
 controller:
   # -- Number of controller pods. Above 1, `--leader-election` is added to csi-provisioner and
-  # csi-resizer (with a Role on leases): one replica works, the others wait. Spread them with
+  # csi-resizer (with a Role on leases): one replica works, the others wait. With a single replica
+  # the Deployment uses the `Recreate` strategy (never two active provisioners). Spread them with
   # `affinity` or `topologySpreadConstraints`, e.g.:
   #   affinity:
   #     podAntiAffinity:
@@ -235,8 +237,8 @@ controller:
     seccompProfile:
       type: RuntimeDefault
   # -- Security context of each container of the controller pods (csi-provisioner, csi-resizer and
-  # the driver): no privilege, no capability, a read-only root filesystem (the driver and the retyc
-  # CLI only write in the in-memory /tmp).
+  # the driver): no privilege, no capability, a read-only root filesystem (the driver only writes in
+  # the in-memory /tmp).
   securityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
@@ -328,22 +330,24 @@ node:
       limits:
         memory: 64Mi
 
-# Enroller: requests the machine accounts of the RetycIdentities (`retyc machine enroll`), keeps
-# their keys in Secrets of the release namespace and checks the approved ones. One replica, same
-# image as the controller, non-root; the keys only touch its in-memory /tmp.
+# Enroller: requests the machine accounts of the RetycIdentities from Retyc (through the retyc-cli
+# core library), keeps their keys in Secrets of the release namespace and checks the approved ones.
+# One replica, same image as the controller, non-root; the keys only touch its in-memory /tmp, in a
+# 0700 directory, during an enrollment.
 enroller:
   # -- Extra /etc/hosts entries of the enroller pod.
   hostAliases: []
-  # -- Extra arguments for the enroller container, e.g. `--max-enrollments=20` to run more than
-  # 6 enrollments at once (raise `resources.limits.memory` with it, about 30Mi each).
+  # -- Extra arguments for the enroller container, e.g. `--max-enrollments=20` to allow more than
+  # 6 enrollment requests waiting for their approval at once.
   extraArgs: []
   # -- Extra environment variables for the enroller container, e.g. an egress proxy. Like the
   # controller, it reads RETYC_API_BASE_URL, RETYC_API_RETRY_MAX_WAIT and RETYC_API_RETRY_MAX_ATTEMPTS.
   extraEnv: []
   extraVolumes: []
   extraVolumeMounts: []
-  # Each pending enrollment waits for the approval (15 minutes at most), about
-  # 30Mi each, 6 at once (`--max-enrollments`): the others wait for their turn.
+  # A pending enrollment is a goroutine polling the Retyc API until its request is approved (15
+  # minutes at most). `--max-enrollments` (6) bounds how many requests wait at once: the others wait
+  # for their turn.
   resources:
     requests:
       cpu: 10m
@@ -371,7 +375,10 @@ mount:
   extraEnv: []
   # -- Extra /etc/hosts entries of the mount pods.
   hostAliases: []
-  # -- Share the host PID namespace (not needed so far, kept for diagnosis).
+  # -- Run the mount pods in the host PID namespace. Off, and not a recommended setup: it exposes the
+  # /proc of every process of the node, the Pod Security Standards forbid it from `baseline` on, and
+  # it is not validated as a way to make a killed caller's interrupts reach the mount (see
+  # doc/architecture.md). Passed to the mount pods as is.
   hostPID: false
   # -- Default resources of a mount pod, overridden per claim by the csi.retycfs.com/mount-cpu-request,
   # -cpu-limit, -memory-request and -memory-limit annotations. The limit leaves room for the FUSE
@@ -389,7 +396,8 @@ mount:
   # other pods. The admission policy refuses an annotation above its ceiling; for a claim that
   # already has one, the mount pod gets the ceiling and the claim a MountResourcesCapped event.
   # Each ceiling left out keeps the driver's own: requests cpu 2 and memory 4Gi, limit memory 8Gi
-  # (no ceiling on the CPU limit).
+  # (no ceiling on the CPU limit). Memory quantities are strings (`1Gi`, or `"1073741824"`): a bare
+  # number is refused by the schema.
   maxResources: {}
   #  requests:
   #    cpu: "1"

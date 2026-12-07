@@ -3,11 +3,13 @@ package retycclient
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 
 	"github.com/retyc/retyc-cli/core/api"
 	"github.com/retyc/retyc-cli/core/config"
 	"github.com/retyc/retyc-cli/core/errkind"
+	"github.com/retyc/retyc-cli/core/service"
 )
 
 // Error is every error a Client method returns: the core's error, classified. Message is the
@@ -61,7 +63,7 @@ func (e *Error) Is(target error) bool {
 		return e.Kind == KindAuthRequired || e.Kind == KindUnauthenticated
 	case ErrConfig:
 		// A plan without machine accounts is told as forbidden but stays a configuration
-		// refusal, as the CLI's exit code 78 did.
+		// refusal: the core's error wraps config.ErrMachineConfig all the same.
 		return e.Kind == KindConfig || errors.Is(e.Err, config.ErrMachineConfig)
 	}
 
@@ -84,7 +86,6 @@ const (
 	KindNotFound          = errkind.NotFound
 	KindGone              = errkind.Gone
 	KindConflict          = errkind.Conflict
-	KindLocked            = errkind.Locked
 	KindInvalid           = errkind.Invalid
 	KindCLITooOld         = errkind.CLITooOld
 	KindAPIError          = errkind.APIError
@@ -138,6 +139,23 @@ func IsNotEnlarged(err error) bool { return hasKind(err, KindCapacityShrink) }
 // IsNotFound reports whether err is a missing resource, the API's 404 or 410 (not_found, gone).
 func IsNotFound(err error) bool { return hasKind(err, KindNotFound, KindGone) }
 
+// IsSpaceGone reports whether the storage space certainly does not exist: the API itself answered
+// so, a 404 carrying its DATAROOM_NOT_FOUND code, or the ID is one no storage space can have
+// (checkSpaceID, no request sent). The API tells a space the caller cannot reach with a 403, so this
+// never means "no access"; a 404 without the code comes from elsewhere (a wrong base URL, a proxy)
+// and says nothing of the space.
+func IsSpaceGone(err error) bool {
+	e, ok := errors.AsType[*Error](err)
+	if !ok {
+		return false
+	}
+	if e.Status == 0 {
+		return e.Kind == KindNotFound && e.Err == nil
+	}
+
+	return e.Status == http.StatusNotFound && e.Code == api.CodeDataroomNotFound
+}
+
 // IsMachineRefused reports whether the machine account is refused, disabled or deleted: see
 // ErrMachineRefused.
 func IsMachineRefused(err error) bool { return errors.Is(err, ErrMachineRefused) }
@@ -145,8 +163,14 @@ func IsMachineRefused(err error) bool { return errors.Is(err, ErrMachineRefused)
 // IsConfig reports whether the machine account's configuration is refused: see ErrConfig.
 func IsConfig(err error) bool { return errors.Is(err, ErrConfig) }
 
-// IsConflict reports whether the API answered 409 (conflict).
-func IsConflict(err error) bool { return hasKind(err, KindConflict) }
+// IsEnrollParams reports whether err is the library refusing the parameters of an enrollment
+// before any request (an organization ID that is no UUID, a display name too long): a
+// configuration error (IsConfig) that Retyc never saw.
+func IsEnrollParams(err error) bool {
+	_, ok := errors.AsType[*service.EnrollParamError](err)
+
+	return ok
+}
 
 // IsForbidden reports whether the API answered 403 (a viewer, a storage space over its plan).
 func IsForbidden(err error) bool { return hasKind(err, KindForbidden) }

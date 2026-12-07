@@ -23,15 +23,29 @@ func (m *Mounter) Detach(target string) error {
 // on target propagates into that copy, whereas unmounting target and mounting it anew would not.
 // The raw syscall, not `mount`: util-linux stats target first, which a dead FUSE mount answers
 // with ENOTCONN. The layers left below are removed by Unpublish.
+//
+// A bind that cannot be made read-only is unmounted again: a read-only volume is never left
+// writable, and the next repair tries anew.
 func (m *Mounter) Rebind(source, target string, readonly bool) error {
-	if err := unix.Mount(source, target, "", unix.MS_BIND, ""); err != nil {
+	mount, unmount := unix.Mount, unix.Unmount
+	if m.mountSys != nil {
+		mount = m.mountSys
+	}
+	if m.unmountSys != nil {
+		unmount = m.unmountSys
+	}
+	if err := mount(source, target, "", unix.MS_BIND, ""); err != nil {
 		return fmt.Errorf("bind mount %s %s: %w", source, target, err)
 	}
 	if !readonly {
 		return nil
 	}
-	if err := unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
-		return fmt.Errorf("remounting %s read-only: %w", target, err)
+	if err := mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+		if uerr := unmount(target, 0); uerr != nil {
+			return fmt.Errorf("remounting %s read-only: %w; and unmounting the writable bind: %w", target, err, uerr)
+		}
+
+		return fmt.Errorf("remounting %s read-only: %w (bind undone)", target, err)
 	}
 
 	return nil

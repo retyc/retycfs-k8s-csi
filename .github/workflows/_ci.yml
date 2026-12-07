@@ -80,10 +80,20 @@ jobs:
           ! helm template x charts/retycfs-csi --set identity.organizationID=$org --set cache.store=redis \
             --set cache.redis.external.url=redis://default:p@redis:6379 \
             --show-only templates/mount-config.yaml | grep -q 'redis://'
-          # The driver no longer has --require-identity: an unknown flag would stop it.
-          ! grep -q -- --require-identity /tmp/managed.yaml /tmp/tenant-only.yaml
-          # The removed token identity fails loudly.
+          # The closed schema refuses a misspelled key and a removed one.
+          ! helm template x charts/retycfs-csi --set controller.replica=2 >/dev/null 2>&1
           ! helm template x charts/retycfs-csi --set credentials.existingSecret=s >/dev/null 2>&1
+          # The examples of the test VMs render, alone and with the Redis one (make vm-helm).
+          for v in dev prod; do
+            helm template x charts/retycfs-csi --set identity.organizationID=$org \
+              -f examples/helm-values/$v-vm-values.yaml >/dev/null
+            helm template x charts/retycfs-csi --set identity.organizationID=$org \
+              -f examples/helm-values/$v-vm-values.yaml -f examples/helm-values/redis-values.yaml >/dev/null
+          done
+          # One controller replica is replaced (Recreate), several are rolled (no strategy: the default).
+          helm template x charts/retycfs-csi --show-only templates/controller-deployment.yaml | grep -q 'type: Recreate'
+          ! helm template x charts/retycfs-csi --set controller.replicas=3 \
+            --show-only templates/controller-deployment.yaml | grep -q 'strategy:'
 
       # Validate the rendered manifests against the Kubernetes API schemas, for the oldest and
       # the newest version the chart claims to support (Chart.yaml kubeVersion). kubeconform has no
@@ -91,7 +101,7 @@ jobs:
       - name: kubeconform
         run: |
           for v in 1.34.0 1.36.0; do
-            for f in /tmp/managed.yaml /tmp/tenant-only.yaml /tmp/ha.yaml /tmp/redis-subchart.yaml; do
+            for f in /tmp/managed.yaml /tmp/tenant-only.yaml /tmp/ha.yaml /tmp/redis-subchart.yaml /tmp/redis-external.yaml; do
               docker run --rm -i ghcr.io/yannh/kubeconform:v0.8.0 \
                 -strict -summary -skip CustomResourceDefinition -kubernetes-version "$v" < "$f"
             done

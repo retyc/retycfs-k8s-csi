@@ -41,20 +41,21 @@ const (
 
 	// AnnotationInitialMembers lists the people CreateVolume adds to the storage space it creates:
 	// "alice@acme.fr:admin,bob@acme.fr:editor,carol@acme.fr", role admin, editor or viewer (the
-	// default). Read at creation only: changing it later changes nothing.
+	// default). Read by CreateVolume only: a retry that finds the claim's space adds the members still
+	// missing, but changing it later changes nothing.
 	AnnotationInitialMembers = "csi.retycfs.com/initial-members"
 )
 
-// Roles of an initial member, as `retyc space user add --role` takes them.
+// Roles of an initial member, as the Retyc API names them (and `retyc space user add --role`).
 const (
 	roleAdmin  = "admin"
 	roleEditor = "editor"
 	roleViewer = "viewer"
 )
 
-// maxInitialMembers bounds AnnotationInitialMembers: each entry is one `retyc space user add` of the
-// controller, as the claim's identity, which whoever writes the claim would otherwise repeat
-// without end.
+// maxInitialMembers bounds AnnotationInitialMembers: each entry is one member addition, with a rekey
+// of the storage space, that the controller makes as the claim's identity, which whoever writes the
+// claim would otherwise repeat without end.
 const maxInitialMembers = 10
 
 // member is one entry of AnnotationInitialMembers.
@@ -94,7 +95,8 @@ func parseInitialMembers(annotations map[string]string) ([]member, error) {
 		default:
 			return nil, fail("entry %q: role %q, want %s, %s or %s", entry, role, roleAdmin, roleEditor, roleViewer)
 		}
-		// A bare address only: no display name, no angle brackets, and nothing a CLI could take for a flag.
+		// A bare address only: no display name, no angle brackets, and no leading "-", which
+		// `retyc space user add`, the way to add a member by hand, would take for a flag.
 		if strings.HasPrefix(email, "-") {
 			return nil, fail("entry %q: %q is not an e-mail address (it must not start with \"-\")", entry, email)
 		}
@@ -129,7 +131,8 @@ func parseMountSettings(settings map[string]string) (mountSettings, error) {
 	}
 	if raw, ok := settings[AnnotationCacheTTL]; ok {
 		d, err := time.ParseDuration(raw)
-		if err != nil || d < 0 {
+		// 0 is refused rather than ignored: the mount pod would silently keep the CLI default.
+		if err != nil || d <= 0 {
 			return ms, fmt.Errorf("annotation %s = %q: want a positive Go duration (30s, 5m)", AnnotationCacheTTL, raw)
 		}
 		ms.Options.CacheTTL = d
@@ -166,6 +169,10 @@ func parseMountSettings(settings map[string]string) (mountSettings, error) {
 	return ms, err
 }
 
+// parseMountResources reads the mount pod's requests and limits. A request above its limit is not
+// refused here, at stage, where it would be final for a volume already provisioned: the mount pod
+// gets the limit, and the claim an event (see mountpod.Manager.Capped). CreateVolume refuses it (see
+// checkMountRequests).
 func parseMountResources(settings map[string]string) (corev1.ResourceRequirements, error) {
 	r := corev1.ResourceRequirements{}
 	for _, a := range []struct {
@@ -193,6 +200,32 @@ func parseMountResources(settings map[string]string) (corev1.ResourceRequirement
 	}
 
 	return r, nil
+}
+
+// checkMountRequests refuses the mount pod resources of a new claim with a request above the limit
+// given with it, at CreateVolume, where the claim names both, rather than leaving the stage to lower
+// it, long after the volume.
+func checkMountRequests(settings map[string]string) error {
+	r, err := parseMountResources(settings)
+	if err != nil {
+		return err
+	}
+	for _, a := range []struct {
+		name                 corev1.ResourceName
+		requestKey, limitKey string
+	}{
+		{corev1.ResourceCPU, AnnotationMountCPURequest, AnnotationMountCPULimit},
+		{corev1.ResourceMemory, AnnotationMountMemoryRequest, AnnotationMountMemoryLimit},
+	} {
+		request, hasRequest := r.Requests[a.name]
+		limit, hasLimit := r.Limits[a.name]
+		if hasRequest && hasLimit && request.Cmp(limit) > 0 {
+			return fmt.Errorf("annotation %s = %q is above %s = %q", a.requestKey, settings[a.requestKey],
+				a.limitKey, settings[a.limitKey])
+		}
+	}
+
+	return nil
 }
 
 // claimOwner reads the owner UID/GID from a claim's annotations. The UID is mandatory, the GID

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"path"
@@ -46,7 +47,9 @@ const terminationMargin = 10 * time.Second
 
 // stuckAfter is how long a pod may stay terminating past its deletion timestamp (which already
 // includes the grace period) before it is taken as finished: its kubelet is gone or hung, and no
-// status will ever come.
+// status will ever come. Its process may still run though: such a pod is not released while its
+// mount answers (see stillRuns), and Prepare checks it again before replacing its mount and spool
+// (the node plugin's refuses a mount that still answers).
 const stuckAfter = time.Minute
 
 // Defaults applied by New to the zero fields of Config.
@@ -71,9 +74,9 @@ const (
 func DefaultResources() corev1.ResourceRequirements {
 	return corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
-			corev1.ResourceCPU: resource.MustParse("50m"), corev1.ResourceMemory: resource.MustParse("256Mi"),
+			corev1.ResourceCPU: resource.MustParse("50m"), corev1.ResourceMemory: resource.MustParse("96Mi"),
 		},
-		Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
+		Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("384Mi")},
 	}
 }
 
@@ -91,9 +94,10 @@ func DefaultMaxResources() corev1.ResourceRequirements {
 	}
 }
 
-// GiveUpRetryAfter is how long a give-up on a 77 lasts, from the exit that caused it: the admin may
-// enable the machine again with the same keys, so the volume is tried once more then, and gives up
-// for as long again if refused still. Kubelet's retries do not extend it. A 78 never expires.
+// GiveUpRetryAfter is how long a give-up on a 77 lasts, from when the node plugin counted the exit
+// that caused it (not from the exit itself, which it may see late): the admin may enable the
+// machine again with the same keys, so the volume is tried once more then, and gives up for as
+// long again if refused still. Kubelet's retries do not extend it. A 78 never expires.
 const GiveUpRetryAfter = 15 * time.Minute
 
 // ErrGaveUp is returned by Ensure once a volume's pods exited MaxFatalExits times in a row with a
@@ -160,6 +164,10 @@ type Manager struct {
 	// dead mount left on Spec.StagingPath by a former pod, create that directory (the CLI mounts on
 	// an existing directory) and an empty SpoolHostPath (mode 0700). Nil skips it.
 	Prepare func(ctx context.Context, spec *Spec) error
+	// MountAnswers reports whether the mount on a staging path answers, an error when it cannot tell:
+	// it is asked before releasing a pod taken as finished without a status that says so (see
+	// stillRuns). Nil asks nothing.
+	MountAnswers func(ctx context.Context, stagingPath string) (bool, error)
 	// HTTP probes /readyz; nil means a client with a 2 s timeout.
 	HTTP *http.Client
 	// Now is the clock of the backoff and of the stuck-pod detection; nil means time.Now.
@@ -373,6 +381,17 @@ func (m *Manager) List(ctx context.Context, nodeName string) ([]State, error) {
 //     (SpecOf) from it, then replaced;
 //   - otherwise the Secret and the pod are created, after Prepare.
 //
+// The Secret of the new pod is created first, owned by the node (see nodeOwner): from then on it is
+// the record of the volume's mount, of the spec asked for, and supersedes the volume's older Secrets
+// without a pod as owner (deleted then). Only then is a former pod released (its own Secret goes
+// with it), and the new one created. Should anything fail past the Secret (the release, Prepare, the
+// pod refused, ctx cancelled), that Secret is what is left of the volume's mount: Pending finds it
+// and SpecOf rebuilds the Spec from it, for the recovery to try again, after a restart of the node
+// plugin as well. It gets its pod as owner once that pod exists (see settle), or goes with Delete,
+// or with the node: the garbage collector deletes it once the Node object is deleted, so that a
+// Secret of keys awaiting its pod does not outlive its node, whose node plugin alone deletes it
+// otherwise.
+//
 // The volume is usable once Ready succeeds on the returned pod. See Manager for the locking.
 func (m *Manager) Ensure(ctx context.Context, spec *Spec) (State, error) {
 	if err := spec.validate(); err != nil {
@@ -385,15 +404,17 @@ func (m *Manager) Ensure(ctx context.Context, spec *Spec) (State, error) {
 	name := Name(spec.NodeName, spec.VolumeID)
 
 	pod, err := m.Kube.CoreV1().Pods(m.cfg.Namespace).Get(ctx, name, metav1.GetOptions{})
+	var former *corev1.Pod
 	switch {
 	case apierrors.IsNotFound(err):
 	case err != nil:
 		return State{}, fmt.Errorf("getting mount pod %s: %w", name, err)
 	default:
-		st, created := m.ensureExisting(ctx, spec, hash, pod)
-		if !created {
+		st, replace := m.ensureExisting(ctx, spec, hash, pod)
+		if !replace {
 			return st.State, st.err
 		}
+		former = pod
 	}
 
 	b := m.backoffState(spec.VolumeID, hash)
@@ -404,7 +425,7 @@ func (m *Manager) Ensure(ctx context.Context, spec *Spec) (State, error) {
 		return absent(spec, b), nil
 	}
 
-	return m.create(ctx, spec, hash)
+	return m.create(ctx, spec, hash, former)
 }
 
 type stateErr struct {
@@ -412,8 +433,8 @@ type stateErr struct {
 	err error
 }
 
-// ensureExisting handles Ensure for a pod that exists. It returns create = true when the pod was
-// released and a new one is due.
+// ensureExisting handles Ensure for a pod that exists. It returns replace = true when the pod is
+// finished and a new one is due: create releases it.
 func (m *Manager) ensureExisting(ctx context.Context, spec *Spec, hash string, pod *corev1.Pod) (stateErr, bool) {
 	st := m.stateOf(pod)
 	st.ConfigChanged = st.ConfigHash != hash
@@ -437,13 +458,15 @@ func (m *Manager) ensureExisting(ctx context.Context, spec *Spec, hash string, p
 		if m.now().Before(st.Backoff.NextRestart) {
 			return stateErr{st, nil}, false
 		}
-		if err := m.release(ctx, pod); err != nil {
+		if runs, err := m.stillRuns(ctx, pod); err != nil || runs {
+			st.Phase = PhaseTerminating
+
 			return stateErr{st, err}, false
 		}
 
-		return stateErr{}, true
+		return stateErr{st, nil}, true
 	default:
-		return stateErr{st, m.ownSecret(ctx, pod)}, false
+		return stateErr{st, m.settle(ctx, pod)}, false
 	}
 }
 
@@ -482,9 +505,29 @@ func (m *Manager) countExit(spec *Spec, hash string, st *State) {
 		st.Name, volumeID, code, st.ExitReason, ExitLabel(*st), b.ConsecutiveFailures)
 }
 
-func (m *Manager) create(ctx context.Context, spec *Spec, hash string) (State, error) {
+// create creates the Secret of spec, releases former (a finished pod being replaced, nil if none),
+// then creates the pod, after Prepare. See Ensure for the order.
+func (m *Manager) create(ctx context.Context, spec *Spec, hash string, former *corev1.Pod) (State, error) {
 	name := Name(spec.NodeName, spec.VolumeID)
 	pods := m.Kube.CoreV1().Pods(m.cfg.Namespace)
+	owner, err := m.nodeOwner(ctx, spec.NodeName)
+	if err != nil {
+		return m.formerState(former, hash), err
+	}
+	secret, err := m.Kube.CoreV1().Secrets(m.cfg.Namespace).Create(ctx, m.buildSecret(spec, hash, owner),
+		metav1.CreateOptions{})
+	if err != nil {
+		return m.formerState(former, hash), fmt.Errorf("creating the secret of mount pod %s: %w", name, err)
+	}
+	// The record of an older spec, left by a replacement that failed, must not be taken up again.
+	if err := m.deleteSecrets(ctx, spec.NodeName, spec.VolumeID, true, secret.Name); err != nil {
+		klog.Warningf("mountpod: %v", err)
+	}
+	if former != nil {
+		if err := m.release(ctx, former); err != nil {
+			return m.formerState(former, hash), err
+		}
+	}
 	// Right before Prepare, which clears the spool: a pod that showed up since (a previous one still
 	// on its way out) must not lose its files.
 	if pod, err := pods.Get(ctx, name, metav1.GetOptions{}); err == nil {
@@ -500,17 +543,8 @@ func (m *Manager) create(ctx context.Context, spec *Spec, hash string) (State, e
 			return State{}, fmt.Errorf("preparing the host for mount pod %s: %w", name, err)
 		}
 	}
-	// Secrets left by a creation that failed midway: nothing uses them.
-	if err := m.deleteSecrets(ctx, spec.NodeName, spec.VolumeID, true); err != nil {
-		return State{}, err
-	}
-	secret, err := m.Kube.CoreV1().Secrets(m.cfg.Namespace).Create(ctx, m.buildSecret(spec, hash), metav1.CreateOptions{})
-	if err != nil {
-		return State{}, fmt.Errorf("creating the secret of mount pod %s: %w", name, err)
-	}
 	pod, err := pods.Create(ctx, m.buildPod(spec, hash, secret.Name), metav1.CreateOptions{})
 	if err != nil {
-		m.deleteSecret(ctx, secret.Name)
 		if apierrors.IsAlreadyExists(err) {
 			// The previous pod is still on its way out: retry later.
 			return State{Name: name, Phase: PhaseTerminating, VolumeID: spec.VolumeID, NodeName: spec.NodeName}, nil
@@ -522,11 +556,70 @@ func (m *Manager) create(ctx context.Context, spec *Spec, hash string) (State, e
 	st := m.stateOf(pod)
 	st.Backoff = m.backoffState(spec.VolumeID, hash)
 
-	return st, m.ownSecret(ctx, pod)
+	return st, m.settle(ctx, pod)
 }
 
-// ownSecret makes the pod the owner of its Secret: the Secret then goes with the pod, whoever
-// deletes it. Each pod has its own Secret (a generated name), so an owner is never moved.
+// formerState is the state of a pod being replaced when its replacement stops short, the zero State
+// without one.
+func (m *Manager) formerState(former *corev1.Pod, hash string) State {
+	if former == nil {
+		return State{}
+	}
+	st := m.stateOf(former)
+	st.ConfigChanged = st.ConfigHash != hash
+	st.Backoff = m.backoffState(st.VolumeID, hash)
+
+	return st
+}
+
+// nodeOwner is the owner reference of the Secrets of the mount pods of a node until their pod exists
+// (see Ensure): the Node object, cluster-scoped, which the garbage collector follows from a namespaced
+// object as well. It is read at each use: a node registered again under the same name has another UID.
+func (m *Manager) nodeOwner(ctx context.Context, nodeName string) (metav1.OwnerReference, error) {
+	node, err := m.Kube.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil {
+		return metav1.OwnerReference{}, fmt.Errorf("reading node %s, the owner of its mount pod secrets: %w", nodeName,
+			err)
+	}
+
+	return metav1.OwnerReference{APIVersion: "v1", Kind: "Node", Name: node.Name, UID: node.UID}, nil
+}
+
+// ownedByPod says whether a Secret has a pod as owner. One that has none is the record of a
+// replacement (see Ensure).
+func ownedByPod(s *corev1.Secret) bool {
+	return slices.ContainsFunc(s.OwnerReferences, func(r metav1.OwnerReference) bool { return r.Kind == "Pod" })
+}
+
+// Settle settles a volume's mount pod that exists and has not finished (see settle): a replacement
+// whose last step failed (the owner of the new pod's Secret not set) leaves Secrets without a pod as
+// owner while that pod runs, which no Ensure of the recovery would settle. A pod absent or finished
+// is left to Ensure. See Manager for the locking.
+func (m *Manager) Settle(ctx context.Context, nodeName, volumeID string) error {
+	st, err := m.Get(ctx, nodeName, volumeID)
+	if err != nil || st.Pod == nil || st.Pod.DeletionTimestamp != nil || m.finished(st.Pod) {
+		return err
+	}
+
+	return m.settle(ctx, st.Pod)
+}
+
+// settle makes a pod that exists the owner of its Secret, then deletes the volume's other Secrets
+// on the node: those without a pod as owner (records of a replacement, see Ensure), and those of
+// former pods (the garbage collector's anyway). There is one pod per volume and node: the pod is now
+// the record of the volume's mount.
+func (m *Manager) settle(ctx context.Context, pod *corev1.Pod) error {
+	if err := m.ownSecret(ctx, pod); err != nil {
+		return err
+	}
+
+	return m.deleteSecrets(ctx, pod.Annotations[LabelNode], pod.Annotations[LabelVolume], false,
+		pod.Annotations[AnnotationSecret])
+}
+
+// ownSecret makes the pod the owner of its Secret, in place of the node: the Secret then goes with
+// the pod, whoever deletes it. Each pod has its own Secret (a generated name), so a pod owner is
+// never moved.
 func (m *Manager) ownSecret(ctx context.Context, pod *corev1.Pod) error {
 	name := pod.Annotations[AnnotationSecret]
 	if name == "" {
@@ -556,40 +649,127 @@ func (m *Manager) ownSecret(ctx context.Context, pod *corev1.Pod) error {
 }
 
 // deleteSecrets deletes the Secrets of a volume's mount pods on a node: all of them, or only those
-// without owner (onlyOrphans).
-func (m *Manager) deleteSecrets(ctx context.Context, nodeName, volumeID string, onlyOrphans bool) error {
-	selector := labels.SelectorFromSet(labels.Set{
-		LabelManagedBy: managedBy, LabelNode: labelValue(nodeName), LabelVolume: labelValue(volumeID),
-	})
-	list, err := m.Kube.CoreV1().Secrets(m.cfg.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+// without a pod as owner (onlyPending), but keep.
+func (m *Manager) deleteSecrets(ctx context.Context, nodeName, volumeID string, onlyPending bool, keep string) error {
+	list, err := m.secrets(ctx, nodeName, volumeID)
 	if err != nil {
-		return fmt.Errorf("listing the secrets of volume %s: %w", volumeID, err)
+		return err
 	}
-	for _, s := range list.Items {
-		if s.Annotations[LabelNode] != nodeName || s.Annotations[LabelVolume] != volumeID ||
-			onlyOrphans && len(s.OwnerReferences) > 0 {
+	var errs []error
+	for i, s := range list {
+		if s.Name == keep || onlyPending && ownedByPod(&list[i]) {
 			continue
 		}
-		m.deleteSecret(ctx, s.Name)
+		errs = append(errs, m.deleteSecret(ctx, s.Name))
+	}
+
+	return errors.Join(errs...)
+}
+
+// secrets lists the Secrets of the mount pods of a node: of one volume, or of all ("").
+func (m *Manager) secrets(ctx context.Context, nodeName, volumeID string) ([]corev1.Secret, error) {
+	set := labels.Set{LabelManagedBy: managedBy, LabelNode: labelValue(nodeName)}
+	if volumeID != "" {
+		set[LabelVolume] = labelValue(volumeID)
+	}
+	list, err := m.Kube.CoreV1().Secrets(m.cfg.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: labels.SelectorFromSet(set).String(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("listing the mount pod secrets of node %s: %w", nodeName, err)
+	}
+
+	// A hashed label value could match another node or volume: the annotations hold the exact ones.
+	return slices.DeleteFunc(list.Items, func(s corev1.Secret) bool {
+		return s.Annotations[LabelNode] != nodeName || volumeID != "" && s.Annotations[LabelVolume] != volumeID
+	}), nil
+}
+
+// Pending returns the volumes of a node (one, or all for "") with a Secret without a pod as owner,
+// made for a pod that replaces another (see Ensure): the pod is absent if its creation failed.
+// The State is read from the newest such Secret, which carries the pod's annotations (staging path,
+// claim, config hash): PhaseAbsent, Pod nil. A volume whose pod exists may be listed too, until
+// settle ran: the caller checks for the pod.
+func (m *Manager) Pending(ctx context.Context, nodeName, volumeID string) ([]State, error) {
+	list, err := m.secrets(ctx, nodeName, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	newest := map[string]*corev1.Secret{}
+	for i := range list {
+		s := &list[i]
+		id := s.Annotations[LabelVolume]
+		if ownedByPod(s) || id == "" {
+			continue
+		}
+		if prev := newest[id]; prev == nil || newer(s, prev) {
+			newest[id] = s
+		}
+	}
+	states := make([]State, 0, len(newest))
+	for _, id := range slices.Sorted(maps.Keys(newest)) {
+		a := newest[id].Annotations
+		states = append(states, State{
+			Name: Name(nodeName, id), Phase: PhaseAbsent, VolumeID: id, NodeName: nodeName,
+			PVCName: a[LabelPVC], PVCNamespace: a[LabelNamespace], ConfigHash: a[AnnotationConfigHash],
+			CLIVersion: a[AnnotationCLIVersion], StagingPath: a[AnnotationStagingPath],
+		})
+	}
+
+	return states, nil
+}
+
+// pendingSecret is the newest Secret without a pod as owner of a volume's mount pods on a node, nil
+// if none.
+func (m *Manager) pendingSecret(ctx context.Context, nodeName, volumeID string) (*corev1.Secret, error) {
+	list, err := m.secrets(ctx, nodeName, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	var found *corev1.Secret
+	for i := range list {
+		if s := &list[i]; !ownedByPod(s) && (found == nil || newer(s, found)) {
+			found = s
+		}
+	}
+
+	return found, nil
+}
+
+// newer orders two Secrets by AnnotationCreatedAt; without it on both (or unreadable), by creation
+// timestamp, to the second, then by name, for a stable order at least.
+func newer(a, b *corev1.Secret) bool {
+	ta, errA := time.Parse(time.RFC3339Nano, a.Annotations[AnnotationCreatedAt])
+	tb, errB := time.Parse(time.RFC3339Nano, b.Annotations[AnnotationCreatedAt])
+	switch {
+	case errA == nil && errB == nil && !ta.Equal(tb):
+		return ta.After(tb)
+	case !a.CreationTimestamp.Equal(&b.CreationTimestamp):
+		return b.CreationTimestamp.Before(&a.CreationTimestamp)
+	}
+
+	return a.Name > b.Name
+}
+
+// deleteSecret deletes a Secret, gone already counting as done.
+func (m *Manager) deleteSecret(ctx context.Context, name string) error {
+	err := m.Kube.CoreV1().Secrets(m.cfg.Namespace).Delete(ctx, name, metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("deleting secret %s: %w", name, err)
 	}
 
 	return nil
 }
 
-// deleteSecret deletes a Secret, logging a failure: the garbage collector or the next sweep retries.
-func (m *Manager) deleteSecret(ctx context.Context, name string) {
-	err := m.Kube.CoreV1().Secrets(m.cfg.Namespace).Delete(ctx, name, metav1.DeleteOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		klog.Warningf("mountpod: deleting secret %s: %v", name, err)
-	}
-}
-
 // Delete stops a volume's mount pod and is meant to be called until it is done, which is when the
-// returned Phase is PhaseExited (the pod is released: ExitCode says how it ended, 1 when writes
-// were lost) or PhaseAbsent. Before that it is PhaseTerminating: SIGTERM was sent and the pod
-// drains, for up to DrainTimeout. The Secret goes with the pod; the backoff is forgotten at the end,
-// unless the volume gave up (see forget) and the finished pod was not deleted by someone else
-// meanwhile (`kubectl delete pod`, the manual way out of a give-up: see startOver).
+// returned Phase is PhaseExited (the pod is released: ExitCode says how it ended, ExitWritesLost
+// when writes were lost, see LostWrites) or PhaseAbsent. Before that it is PhaseTerminating: SIGTERM
+// was sent and the pod drains, for up to DrainTimeout. An error after the release (the Secrets not
+// deleted) comes with PhaseExited: the caller reports the exit then, the next call finding the pod
+// absent. The volume's Secrets on the node are deleted with the pod, a failure returned (the next
+// call deletes them; the recovery takes none up while an unstage fails); the backoff is forgotten at
+// the end, unless the volume gave up (see forget) and the finished pod was not deleted by someone
+// else meanwhile (`kubectl delete pod`, the manual way out of a give-up: see startOver).
 // See Manager for the locking.
 func (m *Manager) Delete(ctx context.Context, nodeName, volumeID string) (State, error) {
 	st, err := m.Get(ctx, nodeName, volumeID)
@@ -600,8 +780,13 @@ func (m *Manager) Delete(ctx context.Context, nodeName, volumeID string) (State,
 	case st.Phase == PhaseAbsent:
 		m.forget(volumeID)
 
-		return st, m.deleteSecrets(ctx, nodeName, volumeID, false)
+		return st, m.deleteSecrets(ctx, nodeName, volumeID, false, "")
 	case m.finished(st.Pod):
+		if runs, err := m.stillRuns(ctx, st.Pod); err != nil || runs {
+			st.Phase = PhaseTerminating
+
+			return st, err
+		}
 		deleted := st.Pod.DeletionTimestamp != nil
 		if err := m.release(ctx, st.Pod); err != nil {
 			return st, err
@@ -614,7 +799,7 @@ func (m *Manager) Delete(ctx context.Context, nodeName, volumeID string) (State,
 		st.Phase = PhaseExited
 		klog.Infof("mountpod: %s (volume %s) released, exit code %s", st.Name, volumeID, fmtCode(st.ExitCode))
 
-		return st, m.deleteSecrets(ctx, nodeName, volumeID, false)
+		return st, m.deleteSecrets(ctx, nodeName, volumeID, false, "")
 	case st.Pod.DeletionTimestamp == nil:
 		// The pod's own grace period: drain timeout + margin.
 		err := m.Kube.CoreV1().Pods(m.cfg.Namespace).Delete(ctx, st.Name, metav1.DeleteOptions{
@@ -647,33 +832,64 @@ func (m *Manager) release(ctx context.Context, pod *corev1.Pod) error {
 	return nil
 }
 
-// SpecOf rebuilds the Spec of an existing pod, with cache as the cache settings, so that the
-// recovery can recreate a pod that died without the claim or the stage request at hand: the
-// owner, options and resources come from AnnotationSpec, the credentials from the pod's Secret,
-// which the pod keeps as long as it exists (its finalizer holds it once it exited).
+// SpecOf rebuilds the Spec of a pod, with cache as the cache settings, so that the recovery can
+// recreate a pod that died without the claim or the stage request at hand: the owner, options and
+// resources come from AnnotationSpec, the credentials from the pod's Secret, which the pod keeps as
+// long as it exists (its finalizer holds it once it exited). For a pod absent (st.Pod nil), both come
+// from the newest Secret made for a replacement that was not created (see Pending), which carries the
+// same annotations.
 func (m *Manager) SpecOf(ctx context.Context, st State, cache Cache) (*Spec, error) {
-	if st.Pod == nil {
-		return nil, fmt.Errorf("mount pod %s is gone: nothing to rebuild its spec from", st.Name)
+	secret, annotations, err := m.specSource(ctx, st)
+	if err != nil {
+		return nil, err
 	}
-	if st.StagingPath == "" {
+	if annotations[AnnotationStagingPath] == "" {
 		return nil, fmt.Errorf("mount pod %s has no %s annotation: nothing to mount on", st.Name, AnnotationStagingPath)
 	}
 	var stored storedSpec
-	if err := json.Unmarshal([]byte(st.Pod.Annotations[AnnotationSpec]), &stored); err != nil {
+	if err := json.Unmarshal([]byte(annotations[AnnotationSpec]), &stored); err != nil {
 		return nil, fmt.Errorf("mount pod %s: annotation %s: %w", st.Name, AnnotationSpec, err)
-	}
-	name := st.Pod.Annotations[AnnotationSecret]
-	secret, err := m.Kube.CoreV1().Secrets(m.cfg.Namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("mount pod %s: reading its secret %q: %w", st.Name, name, err)
 	}
 
 	return &Spec{
-		VolumeID: st.VolumeID, NodeName: st.NodeName, PVCName: st.PVCName, PVCNamespace: st.PVCNamespace,
-		StagingPath: st.StagingPath,
+		VolumeID: annotations[LabelVolume], NodeName: annotations[LabelNode],
+		PVCName: annotations[LabelPVC], PVCNamespace: annotations[LabelNamespace],
+		StagingPath: annotations[AnnotationStagingPath],
 		Credentials: credentialsOf(secret),
 		Cache:       cache, UID: stored.UID, GID: stored.GID, Options: stored.Options, Resources: stored.Resources,
 	}, nil
+}
+
+// specSource returns the Secret of a pod and the annotations to rebuild its Spec from: the pod's,
+// or those of the Secret made for its successor or, the pod absent, for it (see Pending).
+func (m *Manager) specSource(ctx context.Context, st State) (*corev1.Secret, map[string]string, error) {
+	if st.Pod == nil {
+		secret, err := m.pendingSecret(ctx, st.NodeName, st.VolumeID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if secret == nil {
+			return nil, nil, fmt.Errorf("mount pod %s is gone and no secret was made for its replacement: nothing "+
+				"to rebuild its spec from", st.Name)
+		}
+
+		return secret, secret.Annotations, nil
+	}
+	name := st.Pod.Annotations[AnnotationSecret]
+	// A Secret made since for the pod's successor, whose release or creation failed: it holds the
+	// spec last asked for, and may be the only one left (create deletes the Secret of a former pod
+	// that never became its owner).
+	if pending, err := m.pendingSecret(ctx, st.NodeName, st.VolumeID); err != nil {
+		return nil, nil, err
+	} else if pending != nil && pending.Name != name {
+		return pending, pending.Annotations, nil
+	}
+	secret, err := m.Kube.CoreV1().Secrets(m.cfg.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, nil, fmt.Errorf("mount pod %s: reading its secret %q: %w", st.Name, name, err)
+	}
+
+	return secret, st.Pod.Annotations, nil
 }
 
 // credentialsOf reads the identity files back from a pod's Secret (see buildSecret).
@@ -838,6 +1054,29 @@ func terminated(pod *corev1.Pod) *corev1.ContainerStateTerminated {
 	}
 
 	return nil
+}
+
+// stillRuns says whether the process of a finished pod may still run: no status says it ended (the
+// pod is taken as finished because it stayed terminating past stuckAfter, or its node was lost),
+// and its mount still answers, or MountAnswers cannot tell (the error). Such a pod is not released:
+// that would leave a live mount without a pod, which an unstage would then unmount without a drain.
+func (m *Manager) stillRuns(ctx context.Context, pod *corev1.Pod) (bool, error) {
+	staging := pod.Annotations[AnnotationStagingPath]
+	if m.MountAnswers == nil || staging == "" || terminated(pod) != nil || pod.Status.Phase == corev1.PodFailed ||
+		pod.Status.Phase == corev1.PodSucceeded {
+		return false, nil
+	}
+	answers, err := m.MountAnswers(ctx, staging)
+	if err != nil {
+		return true, fmt.Errorf("mount pod %s is taken as finished, but whether its process still runs is unknown: %w",
+			pod.Name, err)
+	}
+	if answers {
+		klog.V(2).Infof("mountpod: %s is taken as finished, but its mount on %s still answers: kept until its process "+
+			"ends", pod.Name, staging)
+	}
+
+	return answers, nil
 }
 
 // finished says whether the mount process is gone for good (with restartPolicy Never, it never

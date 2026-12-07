@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +44,38 @@ type ControllerServer struct {
 	// members tracks the detached additions of initial members (see addInitialMembers), so that
 	// tests can wait for them.
 	members sync.WaitGroup
+
+	// mu guards creating and memberSpaces.
+	mu sync.Mutex
+	// creating holds the volume names a CreateVolume of this process is working on (see
+	// beginCreate).
+	creating map[string]struct{}
+	// memberSpaces holds the storage spaces whose initial members this process adds or added, with
+	// when it finished (zero while running), so that a retry reusing the space tells the claim the
+	// truth about them (see reusedSpaceMembers).
+	memberSpaces map[string]time.Time
+}
+
+// beginCreate marks volume name as being created by this process and returns the function that
+// unmarks it; a name already marked is Aborted, as CSI prescribes for an operation pending on the
+// same volume. It does not wait like keyLock: the waiting call would answer a provisioner that has
+// already given up on it, while Aborted makes it retry with its backoff.
+func (s *ControllerServer) beginCreate(name string) (end func(), err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, pending := s.creating[name]; pending {
+		return nil, status.Errorf(codes.Aborted, "an operation is pending for volume %q", name)
+	}
+	if s.creating == nil {
+		s.creating = map[string]struct{}{}
+	}
+	s.creating[name] = struct{}{}
+
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.creating, name)
+	}, nil
 }
 
 // client returns the retyc client of a request, running as the tenant's identity when the request
@@ -228,11 +261,21 @@ func (s *ControllerServer) CreateVolume(
 		return nil, err
 	}
 
+	// A retry of the provisioner while this call still waits on Retyc would not find the space yet
+	// and create a second one, an orphan holding its reservation: it is refused with Aborted, as CSI
+	// prescribes for an operation pending on the same volume, and the provisioner retries later.
+	end, err := s.beginCreate(name)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
+
 	// Idempotency (CSI requires CreateVolume to be safely retriable): if a storage space titled `name`
 	// already exists, reuse it instead of creating a duplicate. This runs before the quota check
 	// so that a retry after a lost response still succeeds when that space used the last slot.
-	// Best-effort: there is no unique constraint on the backend, a racing double-create is still
-	// possible.
+	// There is no unique constraint on the backend: beginCreate rules out overlapping calls within
+	// this process only. Two controller processes running at once (a rolling update keeping the old
+	// pod beside the new one) can still both create a space for the same name.
 	existing, err := retyc.ListSpaces(ctx)
 	if err != nil {
 		return nil, apiError(err, "listing storage spaces")
@@ -254,10 +297,7 @@ func (s *ControllerServer) CreateVolume(
 			}
 			klog.Infof("CreateVolume: reusing existing storage space %q for volume %q", dr.ID, name)
 			if len(members) > 0 {
-				// Members are added by the call that creates the space only (see addInitialMembers),
-				// possibly still running: nothing to report here, it reports its own failures.
-				s.event(pvc, corev1.EventTypeNormal, reasonInitialMembers, "Storage space %s of volume %s already exists: "+
-					"its initial members (%s) are managed by the attempt that created it", dr.ID, name, AnnotationInitialMembers)
+				s.reusedSpaceMembers(ctx, retyc, pvc, dr, name, members)
 			}
 
 			return createVolumeResponse(dr.ID, reserved, pvcName, pvcNamespace), nil
@@ -286,7 +326,11 @@ func (s *ControllerServer) CreateVolume(
 		return nil, apiError(err, "creating storage space for volume %q", name)
 	}
 	klog.Infof("CreateVolume: created storage space %q for volume %q (%d bytes)", result.ID, name, capacity)
-	s.startInitialMembers(ctx, retyc, pvc, result.ID, members)
+	s.startInitialMembers(ctx, result.ID, func(ctx context.Context) bool {
+		s.addInitialMembers(ctx, retyc, pvc, result.ID, members, 0)
+
+		return true
+	})
 
 	return createVolumeResponse(result.ID, capacity, pvcName, pvcNamespace), nil
 }
@@ -361,6 +405,11 @@ func (s *ControllerServer) checkClaim(
 	if err != nil {
 		return nil, nil, status.Errorf(codes.InvalidArgument, "claim %s/%s: %v", namespace, name, err)
 	}
+	// The mount pod resources are read at stage, which lowers a request above its limit to the
+	// limit: refused now, while the claim can still be fixed before its volume exists.
+	if err := checkMountRequests(pvc.GetAnnotations()); err != nil {
+		return nil, nil, status.Errorf(codes.InvalidArgument, "claim %s/%s: %v", namespace, name, err)
+	}
 
 	return pvc, members, nil
 }
@@ -371,7 +420,8 @@ const (
 	reasonNoAdmin        = "NoHumanAdmin"
 )
 
-// initialMembersTimeout bounds the additions of the initial members, each a CLI call with a rekey.
+// initialMembersTimeout bounds the additions of the initial members, each an API call followed by a
+// rekey of the storage space.
 // The controller pod's terminationGracePeriodSeconds covers it (see Wait).
 const initialMembersTimeout = 5 * time.Minute
 
@@ -382,29 +432,165 @@ func (s *ControllerServer) Wait() {
 	s.members.Wait()
 }
 
-// startInitialMembers runs addInitialMembers in the background, so that CreateVolume answers right
-// after the creation instead of holding the provisioner (whose timeout would make it retry).
-func (s *ControllerServer) startInitialMembers(
-	ctx context.Context, retyc *retycclient.Client, pvc *corev1.PersistentVolumeClaim, id string, members []member,
-) {
+// startInitialMembers runs the work on the initial members of storage space id in the background,
+// so that CreateVolume answers right away instead of holding the provisioner (whose timeout would
+// make it retry). run is bounded by initialMembersTimeout; it returns false when it could not do its
+// work (the members could not be listed): the space is then forgotten, so that a later retry tries
+// again rather than tell the claim that its members were added.
+func (s *ControllerServer) startInitialMembers(ctx context.Context, id string, run func(ctx context.Context) bool) {
 	// Detached from the request, which ends with the response.
 	ctx = context.WithoutCancel(ctx)
-	s.members.Go(func() { s.addInitialMembers(ctx, retyc, pvc, id, members) })
+	s.mu.Lock()
+	if s.memberSpaces == nil {
+		s.memberSpaces = map[string]time.Time{}
+	}
+	// Forget the spaces finished long ago: a retry of their CreateVolume comes within minutes.
+	for space, done := range s.memberSpaces {
+		if !done.IsZero() && time.Since(done) > memberSpacesRetention {
+			delete(s.memberSpaces, space)
+		}
+	}
+	s.memberSpaces[id] = time.Time{}
+	s.mu.Unlock()
+	s.members.Go(func() {
+		ctx, cancel := context.WithTimeout(ctx, initialMembersTimeout)
+		defer cancel()
+		ok := run(ctx)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if ok {
+			s.memberSpaces[id] = time.Now()
+		} else {
+			delete(s.memberSpaces, id)
+		}
+	})
 }
 
-// addInitialMembers adds the claim's initial members to the storage space just created, once: a
-// failure does not fail the volume, whose space exists, and is not retried, but reported on the claim
-// (whoever owns the claim adds the members by hand). Only the call that creates the space adds
-// them, never a retry that finds it, so that they are never added again in a loop; and they run
-// in the background, detached from the request, so that the provisioner giving up on a slow call does not cut them
-// short. With no admin added, the machine alone can transfer the space: that is reported too.
+// memberSpacesRetention is how long the controller remembers having added the initial members of a
+// storage space (see reusedSpaceMembers).
+const memberSpacesRetention = time.Hour
+
+// reusedSpaceMembers handles the initial members of a claim when CreateVolume reuses an existing
+// storage space instead of creating it. A call of this process that is adding them, or added them
+// lately, has them: nothing is done again, and the claim is told so. Otherwise the call that
+// created the space may not have added them all: its creation may have succeeded on the Retyc side
+// while it got an error (a timeout), or the controller may have stopped while adding them. The
+// missing ones are then added, in the background as at creation (see reconcileInitialMembers).
+//
+// The space was found by its title, the CSI volume name, which the provisioner derives from the
+// claim's UID: it is this claim's own space, created by an earlier attempt, not one adopted (a
+// static PV does not go through CreateVolume). Nothing in the API tells who created it, though: a
+// space titled so and shared with the identity by someone else would be found too. Only a space the
+// identity owns, as the spaces it creates, gets members; for any other, the claim is warned.
+func (s *ControllerServer) reusedSpaceMembers(
+	ctx context.Context, retyc *retycclient.Client, pvc *corev1.PersistentVolumeClaim, dr retycclient.Space,
+	name string, members []member,
+) {
+	// beginCreate keeps another CreateVolume of this volume from running meanwhile: the space is
+	// not claimed by another call between this check and startInitialMembers.
+	s.mu.Lock()
+	done, known := s.memberSpaces[dr.ID]
+	s.mu.Unlock()
+	switch {
+	case known && done.IsZero():
+		s.event(pvc, corev1.EventTypeNormal, reasonInitialMembers, "Storage space %s of volume %s already exists: "+
+			"its initial members (%s) are being added by an earlier attempt", dr.ID, name, AnnotationInitialMembers)
+	case known:
+		s.event(pvc, corev1.EventTypeNormal, reasonInitialMembers, "Storage space %s of volume %s already exists: "+
+			"its initial members (%s) were added by an earlier attempt, whose events report any failure",
+			dr.ID, name, AnnotationInitialMembers)
+	case dr.Role != retycclient.RoleOwner:
+		s.event(pvc, corev1.EventTypeWarning, reasonInitialMembers, "Storage space %s of volume %s already exists, "+
+			"but its machine account is not its owner (role %q): the driver does not add its initial members (%s). "+
+			"Check the members of the storage space in Retyc and add the missing ones with `retyc space user add`",
+			dr.ID, name, dr.Role, AnnotationInitialMembers)
+	default:
+		s.startInitialMembers(ctx, dr.ID, func(ctx context.Context) bool {
+			return s.reconcileInitialMembers(ctx, retyc, pvc, dr.ID, name, members)
+		})
+	}
+}
+
+// reconcileInitialMembers adds to an existing storage space those of the claim's initial members it
+// does not have, e-mail addresses compared without case. A member already there keeps its role,
+// even when the claim asks another. When the members cannot be listed, none is added blindly (an
+// addition is not idempotent: the API would add a member twice): the claim is warned to check them,
+// and false returned.
+func (s *ControllerServer) reconcileInitialMembers(
+	ctx context.Context, retyc *retycclient.Client, pvc *corev1.PersistentVolumeClaim, id, name string,
+	members []member,
+) bool {
+	present, err := retyc.ListMembers(ctx, id)
+	if err != nil {
+		klog.Warningf("CreateVolume: space %q: listing its members: %v", id, err)
+		s.event(pvc, corev1.EventTypeWarning, reasonInitialMembers, "Storage space %s of volume %s already exists, "+
+			"but this controller did not add its initial members (%s) and could not list its members (%v): the "+
+			"attempt that created it got an error from Retyc, or the controller stopped before adding them. Check "+
+			"the members of the storage space in Retyc and add the missing ones with `retyc space user add`; "+
+			"without an admin among them, it can only be transferred while its machine account is active",
+			id, name, AnnotationInitialMembers, err)
+
+		return false
+	}
+	roles := make(map[string]string, len(present))
+	for _, m := range present {
+		roles[strings.ToLower(m.Email)] = m.Role
+	}
+	var missing []member
+	var found, otherRole []string
+	admins := 0
+	for _, m := range members {
+		role, ok := roles[strings.ToLower(m.Email)]
+		if !ok {
+			missing = append(missing, m)
+
+			continue
+		}
+		found = append(found, m.Email)
+		if role == roleAdmin || role == retycclient.RoleOwner {
+			admins++
+		}
+		if role != m.Role {
+			otherRole = append(otherRole, fmt.Sprintf("%s is %s, not %s", m.Email, role, m.Role))
+		}
+	}
+	msg := fmt.Sprintf("Storage space %s of volume %s already exists: of its initial members (%s), ", id, name,
+		AnnotationInitialMembers)
+	if len(found) > 0 {
+		msg += "already there: " + strings.Join(found, ", ")
+		if len(otherRole) > 0 {
+			msg += " (role kept: " + strings.Join(otherRole, "; ") + ")"
+		}
+		msg += "; "
+	}
+	if len(missing) > 0 {
+		emails := make([]string, len(missing))
+		for i, m := range missing {
+			emails[i] = m.Email
+		}
+		msg += "adding the missing ones: " + strings.Join(emails, ", ")
+	} else {
+		msg += "none missing"
+	}
+	klog.Infof("CreateVolume: %s", msg)
+	s.event(pvc, corev1.EventTypeNormal, reasonInitialMembers, "%s", msg)
+	s.addInitialMembers(ctx, retyc, pvc, id, missing, admins)
+
+	return true
+}
+
+// addInitialMembers adds the claim's initial members to a storage space, once: a failure does not
+// fail the volume, whose space exists, and is not retried, but reported on the claim (whoever owns
+// the claim adds the members by hand). It runs in the background (see startInitialMembers),
+// detached from the request, so that the provisioner giving up on a slow call does not cut it short.
+// admins counts the admins the space already has among the initial members (see
+// reconcileInitialMembers): with none, and no admin added, the machine alone can transfer the
+// space, which is reported too.
 func (s *ControllerServer) addInitialMembers(
 	ctx context.Context, retyc *retycclient.Client, pvc *corev1.PersistentVolumeClaim, id string, members []member,
+	admins int,
 ) {
-	ctx, cancel := context.WithTimeout(ctx, initialMembersTimeout)
-	defer cancel()
 	var failed []string
-	admins := 0
 	for _, m := range members {
 		if err := retyc.AddMember(ctx, id, m.Email, m.Role); err != nil {
 			klog.Warningf("CreateVolume: space %q: adding %s as %s: %v", id, m.Email, m.Role, err)
@@ -466,8 +652,9 @@ func (s *ControllerServer) DeleteVolume(
 	_, err = retyc.DeleteSpace(ctx, id)
 	if err != nil {
 		// DeleteVolume must be idempotent: a storage space already gone (e.g. a retried call after a
-		// prior successful delete) is success, not an error.
-		if retycclient.IsNotFound(err) {
+		// prior successful delete) is success, not an error. Only on the API's own word, though: any
+		// other 404 (a wrong base URL, a proxy) would have the PV deleted and the space left behind.
+		if retycclient.IsSpaceGone(err) {
 			klog.Infof("DeleteVolume: storage space %q already gone, treating as success", id)
 
 			return &csi.DeleteVolumeResponse{}, nil
@@ -531,8 +718,8 @@ func (s *ControllerServer) ControllerExpandVolume(
 }
 
 // ControllerModifyVolume applies a VolumeAttributesClass: the `versioning` parameter. Disabling
-// versioning is confirmed (-y) on the caller's behalf: the next completed upload of a file then
-// deletes its older versions.
+// versioning is applied at once, without the confirmation `retyc space set` asks for: the next
+// completed upload of a file then deletes its older versions.
 func (s *ControllerServer) ControllerModifyVolume(
 	ctx context.Context, req *csi.ControllerModifyVolumeRequest,
 ) (*csi.ControllerModifyVolumeResponse, error) {
@@ -563,7 +750,7 @@ func (s *ControllerServer) ControllerModifyVolume(
 	return &csi.ControllerModifyVolumeResponse{}, nil
 }
 
-// updateError maps a `space set` failure to a CSI status.
+// updateError maps an UpdateSpace failure to a CSI status.
 func updateError(id string, err error) error {
 	if retycclient.IsNotFound(err) {
 		return status.Errorf(codes.NotFound, "storage space %q not found: %v", id, err)
@@ -577,10 +764,11 @@ func updateError(id string, err error) error {
 //   - no storage left (plan_exceeded, storage_exceeded): ResourceExhausted;
 //   - a reservation that cannot be shrunk or is below the minimum: OutOfRange;
 //   - any other validation error (invalid): InvalidArgument;
-//   - the machine account refused (exit code 77), its configuration refused (78), this CLI refused
-//     as too old (cli_too_old): FailedPrecondition, with what to fix. Not Unauthenticated: in gRPC
-//     it says the RPC's caller is not authenticated, and here the sidecar's call is fine, it is the
-//     identity in the CSI secrets (or the driver's own) that Retyc refuses;
+//   - the machine account refused (disabled or deleted), its configuration refused, the driver's
+//     Retyc library refused as too old (cli_too_old): FailedPrecondition, with what to fix. Not
+//     Unauthenticated: in gRPC it says the RPC's caller is not authenticated, and here the
+//     sidecar's call is fine, it is the identity in the CSI secrets (or the driver's own) that
+//     Retyc refuses;
 //   - the API's 403 (forbidden): PermissionDenied;
 //   - the API's rate limit (rate_limited): Unavailable, which the sidecars retry with a backoff;
 //   - the rest: Internal.
@@ -613,12 +801,32 @@ func apiError(err error, format string, args ...any) error {
 	return status.Errorf(code, "%s: %v%s", fmt.Sprintf(format, args...), err, hint)
 }
 
+// ValidateVolumeCapabilities confirms the capabilities a volume supports. As CSI requires, a volume
+// whose storage space does not exist is NotFound: it is looked up in the storage spaces of the
+// request's identity (read-only), as ControllerExpandVolume does.
 func (s *ControllerServer) ValidateVolumeCapabilities(
-	_ context.Context, req *csi.ValidateVolumeCapabilitiesRequest,
+	ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest,
 ) (*csi.ValidateVolumeCapabilitiesResponse, error) {
-	if req.GetVolumeId() == "" {
+	id := req.GetVolumeId()
+	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
 	}
+	if len(req.GetVolumeCapabilities()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "volume capabilities are required")
+	}
+
+	retyc, err := s.client(ctx, req.GetSecrets(), "")
+	if err != nil {
+		return nil, err
+	}
+	list, err := retyc.ListSpaces(ctx)
+	if err != nil {
+		return nil, apiError(err, "listing storage spaces")
+	}
+	if !slices.ContainsFunc(list.Items, func(dr retycclient.Space) bool { return dr.ID == id }) {
+		return nil, status.Errorf(codes.NotFound, "storage space %q not found", id)
+	}
+
 	for _, cap := range req.GetVolumeCapabilities() {
 		if !isSupportedCapability(cap) {
 			return &csi.ValidateVolumeCapabilitiesResponse{

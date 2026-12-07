@@ -328,6 +328,43 @@ func TestCreateVolume_ExistingSpaceCapacity(t *testing.T) {
 	wantCode(t, err, codes.AlreadyExists)
 }
 
+// A retry arriving while the first call still waits on the creation is Aborted, instead of finding
+// no space yet and creating a second one.
+func TestCreateVolume_PendingSameName(t *testing.T) {
+	f := newFakeRetyc(t)
+	f.srv.Delay(retyctest.RouteCreateSpace, 500*time.Millisecond)
+	s := f.controller(claim(map[string]string{AnnotationUID: "1000"}))
+
+	first := make(chan error, 1)
+	go func() {
+		_, err := s.CreateVolume(context.Background(), createRequest())
+		first <- err
+	}()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, paths := f.bodies(retyctest.RouteCreateSpace); len(paths) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the first call never reached the creation: calls = %q", f.calls())
+		}
+	}
+
+	_, err := s.CreateVolume(context.Background(), createRequest())
+	wantCode(t, err, codes.Aborted)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if bodies, _ := f.bodies(retyctest.RouteCreateSpace); len(bodies) != 1 {
+		t.Fatalf("%d creations, want 1", len(bodies))
+	}
+
+	// Once the first call is done, a retry reuses its space.
+	resp, err := s.CreateVolume(context.Background(), createRequest())
+	if err != nil || resp.GetVolume().GetVolumeId() != createdID {
+		t.Fatalf("retry = %v, %v", resp, err)
+	}
+}
+
 func TestCreateVolume_RefusesBeforeCallingRetyc(t *testing.T) {
 	type edit = func(*csi.CreateVolumeRequest)
 	invalid := codes.InvalidArgument
@@ -346,6 +383,18 @@ func TestCreateVolume_RefusesBeforeCallingRetyc(t *testing.T) {
 		"exponent uid":      {annotations: map[string]string{AnnotationUID: "1e3"}, code: invalid},
 		"invalid gid": {
 			annotations: map[string]string{AnnotationUID: "1000", AnnotationGID: "x"}, code: invalid,
+		},
+		"mount memory request above its limit": {
+			annotations: map[string]string{
+				AnnotationUID: "1000", AnnotationMountMemoryRequest: "1Gi", AnnotationMountMemoryLimit: "512Mi",
+			},
+			code: invalid,
+		},
+		"mount cpu request above its limit": {
+			annotations: map[string]string{
+				AnnotationUID: "1000", AnnotationMountCPURequest: "2", AnnotationMountCPULimit: "500m",
+			},
+			code: invalid,
 		},
 		"unknown parameter": {edit: func(r *csi.CreateVolumeRequest) { r.Parameters["foo"] = "bar" }, code: invalid},
 		"invalid versioning": {
@@ -390,7 +439,7 @@ func TestCreateVolume_RefusesBeforeCallingRetyc(t *testing.T) {
 	}
 }
 
-func TestCreateVolume_QuotaAndCLIErrors(t *testing.T) {
+func TestCreateVolume_QuotaAndAPIErrors(t *testing.T) {
 	ok := claim(map[string]string{AnnotationUID: "1000"})
 
 	f := newFakeRetyc(t)
@@ -525,7 +574,7 @@ func TestControllerExpandVolume(t *testing.T) {
 }
 
 // The kinds of the API's refusals decide the code, whatever the text says.
-func TestCLIErrorKinds(t *testing.T) {
+func TestCreateVolume_ErrorKinds(t *testing.T) {
 	ok := claim(map[string]string{AnnotationUID: "1000"})
 	for name, tc := range map[string]struct {
 		// program fails the creation, the way the API refuses it.
@@ -588,7 +637,7 @@ func TestCLIErrorKinds(t *testing.T) {
 	_, err = f.controller(ok).CreateVolume(context.Background(), createRequest())
 	wantCode(t, err, codes.FailedPrecondition)
 	if !strings.Contains(err.Error(), "too old") {
-		t.Fatalf("error = %v, want a hint on the CLI version", err)
+		t.Fatalf("error = %v, want a hint on the library version", err)
 	}
 	f = newFakeRetyc(t)
 	f.srv.Fail(retyctest.RouteDeleteSpace, retyctest.Response{
@@ -605,6 +654,12 @@ func TestCLIErrorKinds(t *testing.T) {
 	}
 	f.srv.Fail(retyctest.RouteDeleteSpace, retyctest.Response{Status: 429, Detail: "slow down"})
 	wantCode(t, deleteVolume(), codes.Unavailable)
+	// A 404 without the API's code is not the API telling the space is gone (a wrong base URL, a
+	// proxy): the volume is kept.
+	f.srv.Fail(retyctest.RouteDeleteSpace, retyctest.Response{Status: 404, Detail: "Not Found"})
+	if err := deleteVolume(); err == nil {
+		t.Fatal("DeleteVolume took a 404 without DATAROOM_NOT_FOUND for a storage space gone")
+	}
 
 	// A kind wins over the text: an error whose text tells a missing storage space is no missing
 	// storage space.
@@ -908,4 +963,41 @@ func TestCreateVolume_TenantClassWithoutSecrets(t *testing.T) {
 	if _, err := s.CreateVolume(ctx, req); err != nil {
 		t.Fatalf("with secrets: %v", err)
 	}
+}
+
+// ValidateVolumeCapabilities: capabilities are required, and a volume whose storage space does
+// not exist is NotFound, as CSI requires.
+func TestValidateVolumeCapabilities(t *testing.T) {
+	f := newFakeRetyc(t)
+	f.space("default", api.Dataroom{ID: "dr-1", Title: "pvc-1"})
+	s := f.controller()
+	caps := createRequest().GetVolumeCapabilities()
+
+	resp, err := s.ValidateVolumeCapabilities(context.Background(), &csi.ValidateVolumeCapabilitiesRequest{
+		VolumeId: "dr-1", VolumeCapabilities: caps,
+	})
+	if err != nil || resp.GetConfirmed() == nil {
+		t.Fatalf("existing volume = %+v, %v; want confirmed", resp, err)
+	}
+
+	block := []*csi.VolumeCapability{{
+		AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
+		AccessMode: caps[0].GetAccessMode(),
+	}}
+	resp, err = s.ValidateVolumeCapabilities(context.Background(), &csi.ValidateVolumeCapabilitiesRequest{
+		VolumeId: "dr-1", VolumeCapabilities: block,
+	})
+	if err != nil || resp.GetConfirmed() != nil || resp.GetMessage() == "" {
+		t.Fatalf("block capability = %+v, %v; want not confirmed", resp, err)
+	}
+
+	_, err = s.ValidateVolumeCapabilities(context.Background(), &csi.ValidateVolumeCapabilitiesRequest{
+		VolumeId: "dr-1",
+	})
+	wantCode(t, err, codes.InvalidArgument)
+
+	_, err = s.ValidateVolumeCapabilities(context.Background(), &csi.ValidateVolumeCapabilitiesRequest{
+		VolumeId: "dr-gone", VolumeCapabilities: caps,
+	})
+	wantCode(t, err, codes.NotFound)
 }

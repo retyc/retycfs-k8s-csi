@@ -48,6 +48,10 @@ const (
 	// a secret): the enroller checks that machine at once when the pod exits with 77 (see
 	// RefusedMachine).
 	AnnotationMachineID = driverName + "/machine-id"
+	// AnnotationCreatedAt is when the node plugin created a Secret (RFC 3339, to the nanosecond): the
+	// newest of a volume's Secrets without a pod as owner is the record of its mount (see Pending),
+	// and the creation timestamp is to the second only.
+	AnnotationCreatedAt = driverName + "/created-at"
 
 	appName         = "retycfs-mount"
 	managedBy       = "retycfs-k8s-csi"
@@ -143,7 +147,7 @@ func (s *Spec) validate() error {
 	return nil
 }
 
-// Name is the name of the mount pod (and of its Secret) of a volume on a node: stable, so that a
+// Name is the name of the mount pod of a volume on a node (its Secrets add a suffix): stable, so that a
 // restarted node plugin finds its pods again, and short whatever the length of the inputs.
 func Name(nodeName, volumeID string) string {
 	sum := sha256.Sum256([]byte(nodeName + "\x00" + volumeID))
@@ -194,9 +198,10 @@ func configHash(spec *Spec, resources corev1.ResourceRequirements, image string)
 }
 
 // Capped returns r, the resources a claim asks for its mount pod, with every request and limit above
-// its ceiling (Config.MaxResources) lowered to it, and what was lowered, for the caller to report
-// ("memory request 60Gi lowered to 4Gi"). The configured defaults (Config.Resources) are the
-// administrator's and have no ceiling.
+// its ceiling (Config.MaxResources) lowered to it, then every request above the limit the pod gets
+// (the claim's, or else the configured one) lowered to that limit, which the API server would refuse;
+// and what was lowered, for the caller to report ("memory request 60Gi lowered to 4Gi"). The
+// configured defaults (Config.Resources) are the administrator's and have no ceiling.
 func (m *Manager) Capped(r corev1.ResourceRequirements) (corev1.ResourceRequirements, []string) {
 	out := corev1.ResourceRequirements{Requests: corev1.ResourceList{}, Limits: corev1.ResourceList{}}
 	var lowered []string
@@ -219,13 +224,25 @@ func (m *Manager) Capped(r corev1.ResourceRequirements) (corev1.ResourceRequirem
 			l.out[name] = q.DeepCopy()
 		}
 	}
+	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+		req, asked := out.Requests[name]
+		limit, limited := out.Limits[name]
+		if !limited {
+			limit, limited = m.cfg.Resources.Limits[name]
+		}
+		if asked && limited && req.Cmp(limit) > 0 {
+			lowered = append(lowered, fmt.Sprintf("%s request %s lowered to its limit %s", name, req.String(),
+				limit.String()))
+			out.Requests[name] = limit.DeepCopy()
+		}
+	}
 
 	return out, lowered
 }
 
 // resources merges the spec's requests and limits, capped (see Capped), over the configured ones. A
-// request above its limit is lowered to the limit when it is a default: an annotation that lowers a
-// limit alone wins. Both set by the spec, the API server refuses the pod and Ensure reports it.
+// request above its limit is lowered to the limit: a default one silently (an annotation that lowers
+// a limit alone wins), an annotation's with a report (see Capped).
 func (m *Manager) resources(spec *Spec) corev1.ResourceRequirements {
 	out := corev1.ResourceRequirements{Requests: corev1.ResourceList{}, Limits: corev1.ResourceList{}}
 	asked, _ := m.Capped(spec.Resources)
@@ -240,8 +257,7 @@ func (m *Manager) resources(spec *Spec) corev1.ResourceRequirements {
 		}
 	}
 	for name, limit := range out.Limits {
-		_, explicit := spec.Resources.Requests[name]
-		if req, ok := out.Requests[name]; ok && !explicit && req.Cmp(limit) > 0 {
+		if req, ok := out.Requests[name]; ok && req.Cmp(limit) > 0 {
 			out.Requests[name] = limit.DeepCopy()
 		}
 	}
@@ -337,7 +353,8 @@ func specAnnotation(spec *Spec) string {
 // buildSecret returns a new Secret for a pod of spec: each pod gets its own, so that a former pod
 // never takes the Secret of its successor away when the garbage collector deletes it. It holds the
 // files the CLI reads (client.key, age.key, machine.json) under their names, which SpecOf reads back.
-func (m *Manager) buildSecret(spec *Spec, hash string) *corev1.Secret {
+// owner is the node's (see nodeOwner), until the pod exists.
+func (m *Manager) buildSecret(spec *Spec, hash string, owner metav1.OwnerReference) *corev1.Secret {
 	data := spec.Credentials.MachineFiles()
 	if spec.Cache.RedisURL != "" {
 		data[secretRedisURL] = []byte(spec.Cache.RedisURL)
@@ -345,6 +362,8 @@ func (m *Manager) buildSecret(spec *Spec, hash string) *corev1.Secret {
 
 	meta := m.objectMeta(spec, hash)
 	meta.Name += "-" + randomSuffix()
+	meta.OwnerReferences = []metav1.OwnerReference{owner}
+	meta.Annotations[AnnotationCreatedAt] = time.Now().UTC().Format(time.RFC3339Nano)
 
 	return &corev1.Secret{ObjectMeta: meta, Type: corev1.SecretTypeOpaque, Data: data}
 }

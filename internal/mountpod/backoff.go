@@ -105,7 +105,7 @@ func isFatal(code int32) bool {
 }
 
 // Backoff is the restart state of one volume's mount pod on this node, kept in memory: a node
-// plugin restart forgets it, as a restart of the old supervisor did.
+// plugin restart forgets it.
 type Backoff struct {
 	// ConsecutiveFailures counts the pod exits since a pod was last seen ready or ran for
 	// StableAfter; it drives the delay.

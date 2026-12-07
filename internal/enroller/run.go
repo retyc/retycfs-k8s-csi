@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -46,6 +47,16 @@ func (w *worker) schedule(d time.Duration, f func()) {
 	w.later = time.AfterFunc(d, f)
 }
 
+// cancelLater drops the pass scheduled after a delay, if any.
+func (w *worker) cancelLater() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.later != nil {
+		w.later.Stop()
+		w.later = nil
+	}
+}
+
 // passStarting clears the stop of the previous pass: the next one reads the object, deletion
 // included, after it.
 func (w *worker) passStarting() {
@@ -84,16 +95,22 @@ func (w *worker) stop() {
 }
 
 // Run watches the RetycIdentity objects until ctx is done. Every AuthInterval each one gets a pass
-// (an approved machine's auth status, a Blocked one's PVs); every SweepInterval the orphan Secrets
-// are swept and the cluster-wide RetycIdentity is created if missing (EnsureClusterIdentity). Run
-// it in a single replica: the passes are not coordinated across processes. Run may be called again
-// once it returned, never concurrently.
-func (e *Enroller) Run(ctx context.Context) error {
+// (a Blocked one's PVs); an approved machine's auth status is checked by a pass scheduled
+// AuthInterval after its last check (see nextAuth), not by that resync. Every SweepInterval the
+// orphan Secrets are swept and the cluster-wide RetycIdentity is created if missing
+// (EnsureClusterIdentity). Run it in a single replica: the passes are not coordinated across
+// processes. Run may be called again once it returned, never concurrently.
+func (e *Enroller) Run(parent context.Context) error {
+	// The workers and the informers end with ctx only: Run cancels it before waiting for them, also
+	// when it fails while parent lives.
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
 	e.mu.Lock()
 	e.stopped = false
 	e.workers = map[string]*worker{}
 	e.lastAuth = map[types.UID]time.Time{}
 	e.authDue = map[types.UID]bool{}
+	e.refusals = map[types.UID]refusal{}
 	e.mu.Unlock()
 
 	factory := dynamicinformer.NewDynamicSharedInformerFactory(e.Dynamic, e.authInterval())
@@ -114,9 +131,9 @@ func (e *Enroller) Run(ctx context.Context) error {
 	e.mu.Unlock()
 	factory.Start(ctx.Done())
 	if !cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
+		e.stop(cancel)
 		factory.Shutdown()
-		e.stop()
-		if ctx.Err() != nil {
+		if parent.Err() != nil {
 			return nil
 		}
 
@@ -125,12 +142,13 @@ func (e *Enroller) Run(ctx context.Context) error {
 	// Once the RetycIdentities are known: a pod found exited at the start finds its identity.
 	pods, err := e.watchMountPods(ctx)
 	if err != nil {
+		e.stop(cancel)
 		factory.Shutdown()
-		e.stop()
 
 		return err
 	}
 	defer pods.Shutdown()
+	defer cancel() // before pods.Shutdown, which waits for the informer to end
 	klog.Infof("enroller: watching RetycIdentities, Secrets and mount pods in namespace %s", e.Namespace)
 
 	sweep := e.SweepInterval
@@ -144,8 +162,8 @@ func (e *Enroller) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			e.stop(cancel)
 			factory.Shutdown()
-			e.stop()
 
 			return nil
 		case <-ticker.C:
@@ -166,7 +184,8 @@ func (e *Enroller) event(ctx context.Context, obj any, stop bool) {
 	}
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil || name != ObjectName {
-		if _, isNew := obj.(*cache.DeletedFinalStateUnknown); !isNew && err == nil {
+		// Logged once, not again for the tombstone of its deletion.
+		if _, tombstone := obj.(cache.DeletedFinalStateUnknown); !tombstone && err == nil {
 			klog.V(2).Infof("enroller: RetycIdentity %s ignored: only %q is acted on", key, ObjectName)
 		}
 
@@ -203,11 +222,13 @@ func (e *Enroller) enqueue(ctx context.Context, namespace, name string) {
 	}
 }
 
-// stop waits for the workers, once no new one may start.
-func (e *Enroller) stop() {
+// stop cancels the workers' context with cancel and waits for them, once no new one may start: they
+// only end with their context.
+func (e *Enroller) stop(cancel context.CancelFunc) {
 	e.mu.Lock()
 	e.stopped = true
 	e.mu.Unlock()
+	cancel()
 	e.wg.Wait()
 }
 
@@ -233,7 +254,10 @@ func (e *Enroller) work(ctx context.Context, namespace, name string, w *worker) 
 		case <-w.kick:
 		}
 		w.passStarting()
-		res := e.reconcile(ctx, w, namespace, name)
+		res := e.safeReconcile(ctx, w, namespace, name)
+		if ctx.Err() != nil {
+			return // stopping: no pass to schedule
+		}
 		switch {
 		case res.again:
 			select {
@@ -247,12 +271,28 @@ func (e *Enroller) work(ctx context.Context, namespace, name string, w *worker) 
 			if len(w.kick) == 0 {
 				delete(e.workers, key)
 				e.mu.Unlock()
+				// The next auth check of an object now gone would start a worker for nothing.
+				w.cancelLater()
 
 				return
 			}
 			e.mu.Unlock()
 		}
 	}
+}
+
+// safeReconcile is reconcile, a panic of the pass logged and turned into a pass after RetryDelay:
+// unrecovered in a worker, it would end the process, every identity's pass with it, and the same
+// object would panic again at each restart.
+func (e *Enroller) safeReconcile(ctx context.Context, w *worker, namespace, name string) (res result) {
+	defer func() {
+		if r := recover(); r != nil {
+			klog.Errorf("enroller: %s/%s: the pass panicked: %v\n%s", namespace, name, r, debug.Stack())
+			res = result{after: e.retryDelay()}
+		}
+	}()
+
+	return e.reconcile(ctx, w, namespace, name)
 }
 
 // watchMountPods starts an informer on the mount pods of the driver's namespace: one that exits with
@@ -322,22 +362,58 @@ func (e *Enroller) recheck(ctx context.Context, namespace, name string, uid type
 	e.enqueue(ctx, namespace, name)
 }
 
-// nextAuth returns how long until the next auth check of an approved identity is due when it comes
-// sooner than the informer's resync: the machine refused, or a recheck asked by a mount pod. The
-// delay runs from the last check, so that the passes in between (status writes, resyncs) do not push
-// it back. ok is false when the resync is soon enough.
+// nextAuth returns how long until the next auth check of an approved identity is due: AuthInterval
+// after the last one, refusedWait while the machine is refused, RefusedAuthInterval for a recheck
+// asked by a mount pod. The delay runs from the last check, so that the passes in between (status
+// writes, resyncs) do not push it back, and the informer's resync, at a phase of its own, does not
+// make a check that came in between wait for the resync after next. ok is false for an identity
+// never checked (no AuthChecker): the resync is enough.
 func (e *Enroller) nextAuth(uid types.UID, st *Status) (time.Duration, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !machineRefused(st) && !e.authDue[uid] {
-		return 0, false
-	}
-	wait := e.refusedAuthInterval()
-	if last, ok := e.lastAuth[uid]; ok {
-		wait = last.Add(e.refusedAuthInterval()).Sub(e.now())
+	interval := e.authWait(uid, st)
+	last, checked := e.lastAuth[uid]
+	if !checked {
+		if interval == e.authInterval() {
+			return 0, false
+		}
+
+		return interval, true
 	}
 
-	return max(wait, time.Second), true
+	return max(last.Add(interval).Sub(e.now()), time.Second), true
+}
+
+// authWait is the delay from the last auth check of an approved identity to the next one:
+// refusedWait while the machine is refused, RefusedAuthInterval for a recheck asked by a mount pod,
+// AuthInterval otherwise. Called with e.mu held.
+func (e *Enroller) authWait(uid types.UID, st *Status) time.Duration {
+	switch {
+	case machineRefused(st):
+		return e.refusedWait(uid)
+	case e.authDue[uid]:
+		return e.refusedAuthInterval()
+	}
+
+	return e.authInterval()
+}
+
+// refusal counts the checks in a row that found the machine of an identity refused.
+type refusal struct {
+	checks int
+	// key is the identity.Credentials.Key of the machine refused: another one starts over.
+	key string
+}
+
+// refusedWait is the delay between two checks of a refused machine: RefusedAuthInterval after the
+// first refusal, doubled at each one in a row, up to MaxRefusedAuthInterval. Called with e.mu held.
+func (e *Enroller) refusedWait(uid types.UID) time.Duration {
+	wait, limit := e.refusedAuthInterval(), e.maxRefusedAuthInterval()
+	for i := 1; i < e.refusals[uid].checks && wait < limit; i++ {
+		wait *= 2
+	}
+
+	return min(wait, limit)
 }
 
 // machineRefused says whether the last auth check found the machine disabled or deleted in Retyc.
@@ -347,9 +423,9 @@ func machineRefused(st *Status) bool {
 	return c != nil && c.Status == metav1.ConditionFalse && c.Reason == ReasonMachineRefused
 }
 
-// checkAuth runs `retyc auth status` as the approved identity, at most once per AuthInterval (per
-// RefusedAuthInterval while the machine is refused, or once a mount pod found it refused), and sets
-// the Active condition.
+// checkAuth checks the approved identity with Retyc (Auth, as `retyc auth status` does), at most
+// once per AuthInterval (once per refusedWait while the machine is refused, per RefusedAuthInterval
+// once a mount pod found it refused), and sets the Active condition.
 func (p *pass) checkAuth(ctx context.Context, creds *identity.Credentials) {
 	e, ri, st := p.e, p.ri, &p.st
 	if e.Auth == nil {
@@ -357,17 +433,22 @@ func (p *pass) checkAuth(ctx context.Context, creds *identity.Credentials) {
 	}
 	wasRefused := machineRefused(st)
 	now := e.now()
+	key := creds.Key()
 	e.mu.Lock()
 	if e.lastAuth == nil {
 		e.lastAuth = map[types.UID]time.Time{}
 	}
-	interval := e.authInterval()
-	if wasRefused || e.authDue[ri.UID] {
-		interval = e.refusedAuthInterval()
+	if e.refusals == nil {
+		e.refusals = map[types.UID]refusal{}
 	}
-	// A tenth of slack: the informer's resync, or the pass after a refusal, comes every interval too.
+	if r, ok := e.refusals[ri.UID]; ok && r.key != key {
+		delete(e.refusals, ri.UID) // another machine: its backoff starts over
+	}
+	interval := e.authWait(ri.UID, st)
+	// The pass that comes for the check is scheduled for last+interval (nextAuth): the others, a
+	// resync or a status write, find it too recent.
 	last, ok := e.lastAuth[ri.UID]
-	if ok && now.Sub(last) < interval*9/10 {
+	if ok && now.Sub(last) < interval {
 		e.mu.Unlock()
 
 		return
@@ -377,6 +458,17 @@ func (p *pass) checkAuth(ctx context.Context, creds *identity.Credentials) {
 	e.mu.Unlock()
 
 	err := e.Auth(ctx, creds)
+	switch {
+	case err == nil:
+		e.mu.Lock()
+		delete(e.refusals, ri.UID)
+		e.mu.Unlock()
+	case retycclient.IsMachineRefused(err):
+		e.mu.Lock()
+		r := e.refusals[ri.UID]
+		e.refusals[ri.UID] = refusal{checks: r.checks + 1, key: key}
+		e.mu.Unlock()
+	}
 	cond := metav1.Condition{Type: ConditionActive, ObservedGeneration: ri.Generation}
 	switch {
 	case err == nil:

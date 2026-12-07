@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -92,6 +93,54 @@ type NodeServer struct {
 	// driverDirUnreadable is set once the error on kubelet's driver directory is logged (see
 	// driverDirReadable).
 	driverDirUnreadable atomic.Bool
+	// repairTimeout replaces the const repairTimeout when set (tests).
+	repairTimeout time.Duration
+	// volume ID → string: what MountResourcesCapped last reported for the volume, see stageSpec.
+	cappedReported sync.Map
+	// volume ID → time.Time: when warnPodless last warned of the volume.
+	podlessWarned sync.Map
+	// mount point → *pendingState: the stat of mountState under way, see mountState.
+	states sync.Map
+	// stateTimeout replaces the const stateTimeout when set (tests).
+	stateTimeout time.Duration
+}
+
+// stateTimeout bounds mountState: the stat of a FUSE mount whose process hangs (alive, but not
+// answering) blocks until the process answers or dies, and the caller may hold the volume's lock.
+const stateTimeout = 10 * time.Second
+
+// pendingState is a call of Mounter.State under way, and its result once done is closed.
+type pendingState struct {
+	done               chan struct{}
+	mounted, corrupted bool
+	err                error
+}
+
+// mountState is Mounter.State bounded by stateTimeout: past it, the mount is taken as not answering,
+// an error, so that nothing is unmounted, replaced or bound on a doubt. The stat goes on in the
+// background as long as the mount hangs, and is joined by the next calls on the same mount point
+// instead of starting another one: one blocked goroutine per mount point at most.
+func (s *NodeServer) mountState(target string) (mounted, corrupted bool, err error) {
+	call := &pendingState{done: make(chan struct{})}
+	if v, running := s.states.LoadOrStore(target, call); running {
+		call = v.(*pendingState) //nolint:forcetypeassert // only *pendingState are stored
+	} else {
+		go func() {
+			call.mounted, call.corrupted, call.err = s.Mounter.State(target)
+			s.states.CompareAndDelete(target, call)
+			close(call.done)
+		}()
+	}
+	timeout := cmp.Or(s.stateTimeout, stateTimeout)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-call.done:
+		return call.mounted, call.corrupted, call.err
+	case <-timer.C:
+		return false, false, fmt.Errorf("the mount on %s does not answer within %s: its process hangs", target,
+			timeout)
+	}
 }
 
 func (s *NodeServer) NodeGetCapabilities(
@@ -142,15 +191,28 @@ const busyFor = 10 * time.Minute
 
 // markBusy records that kubelet is staging or unstaging a volume: between two of its retries the
 // mount pod may not be mounted on the staging path yet, or be draining, and must be left to the
-// stage or unstage. The mark stays only while the call returns Aborted, that is while kubelet
-// retries: any other outcome clears it (see clearBusy).
+// stage or unstage. The mark stays only while kubelet retries: for a stage, while it returns Aborted
+// (see clearBusy); for an unstage, which kubelet retries until it succeeds, until it succeeds (a
+// record of the volume's mount left by a failed unstage must not be taken up again meanwhile).
 func (s *NodeServer) markBusy(volumeID string) { s.busy.Store(volumeID, time.Now()) }
 
-// clearBusy drops the mark of markBusy once a stage or unstage returns anything but Aborted.
+// clearBusy drops the mark of markBusy once a stage returns anything but Aborted.
 func (s *NodeServer) clearBusy(volumeID string, err error) {
 	if status.Code(err) != codes.Aborted {
 		s.busy.Delete(volumeID)
 	}
+}
+
+// lockVolume takes the volume's lock for a CSI call, waiting at most until the call's deadline:
+// Aborted then, the CSI code of an operation already under way on the volume (a long drain, a
+// repair), which kubelet retries.
+func (s *NodeServer) lockVolume(ctx context.Context, volumeID string) (func(), error) {
+	unlock, err := s.locks.Lock(ctx, volumeID)
+	if err != nil {
+		return nil, status.Errorf(codes.Aborted, "volume %s: another operation on it is under way: %v", volumeID, err)
+	}
+
+	return unlock, nil
 }
 
 func (s *NodeServer) isBusy(volumeID string) bool {
@@ -169,7 +231,11 @@ func (s *NodeServer) NodeStageVolume(
 	if req.GetVolumeCapability() == nil || !isSupportedCapability(req.GetVolumeCapability()) {
 		return nil, status.Error(codes.InvalidArgument, "only filesystem volumes are supported")
 	}
-	defer s.locks.Lock(volumeID)()
+	unlock, err := s.lockVolume(ctx, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	s.markBusy(volumeID)
 	defer func() { s.clearBusy(volumeID, err) }()
 
@@ -235,13 +301,21 @@ func (s *NodeServer) stageSpec(
 		return nil, nil, status.Errorf(codes.InvalidArgument, "volume %s (claim %s/%s): %v", req.GetVolumeId(),
 			namespace, name, err)
 	}
-	// Above the administrator's ceilings, the mount pod gets the ceiling (mountpod.Manager.Capped).
+	// Above the administrator's ceilings, the mount pod gets the ceiling, and a request above its
+	// limit the limit (mountpod.Manager.Capped).
 	if _, lowered := s.Pods.Capped(ms.Resources); len(lowered) > 0 {
-		klog.Warningf("NodeStageVolume: volume %s (claim %s/%s): %s", req.GetVolumeId(), namespace, name,
-			strings.Join(lowered, ", "))
-		s.event(claim, corev1.EventTypeWarning, reasonCapped, "The mount pod of volume %s gets less than the "+
-			"csi.retycfs.com/mount-* annotations ask for: %s (the ceilings of the driver, mount.maxResources)",
-			req.GetVolumeId(), strings.Join(lowered, ", "))
+		// Once per volume and ask, not at each of kubelet's retries of the stage.
+		what := strings.Join(lowered, ", ")
+		if prev, _ := s.cappedReported.Swap(req.GetVolumeId(), what); prev == what {
+			klog.V(2).Infof("NodeStageVolume: volume %s (claim %s/%s): %s", req.GetVolumeId(), namespace, name, what)
+		} else {
+			klog.Warningf("NodeStageVolume: volume %s (claim %s/%s): %s", req.GetVolumeId(), namespace, name, what)
+			s.event(claim, corev1.EventTypeWarning, reasonCapped, "The mount pod of volume %s gets less than the "+
+				"csi.retycfs.com/mount-* annotations ask for: %s (the ceilings of the driver, mount.maxResources; a "+
+				"request is at most its limit)", req.GetVolumeId(), what)
+		}
+	} else {
+		s.cappedReported.Delete(req.GetVolumeId())
 	}
 	creds, err := resolveIdentity(req.GetSecrets(), s.IdentityDir, func() error {
 		return s.checkDefaultIdentity(ctx, req.GetVolumeId(), claim)
@@ -393,6 +467,8 @@ func (s *NodeServer) restage(ctx context.Context, spec *mountpod.Spec, st mountp
 func (s *NodeServer) recreate(ctx context.Context, spec *mountpod.Spec) error {
 	st, err := s.Pods.Delete(ctx, spec.NodeName, spec.VolumeID)
 	if err != nil {
+		s.reportExitEarly(ctx, st) // released already, maybe: see NodeUnstageVolume
+
 		return status.Errorf(codes.Unavailable, "%v", err)
 	}
 	if st.Phase == mountpod.PhaseTerminating {
@@ -428,9 +504,17 @@ func (s *NodeServer) checkReady(ctx context.Context, st mountpod.State) error {
 			next = "at " + st.Backoff.NextRestart.Format(time.RFC3339)
 		}
 
-		return status.Errorf(codes.Aborted, "mount pod %s exited (code %s, %s %s), %d failures in a row: restarting %s",
-			st.Name, exitCode(st.ExitCode, st.Backoff.LastExitCode), st.ExitReason, st.ExitMessage,
-			st.Backoff.ConsecutiveFailures, next)
+		// Absent, the pod is gone: what it said is kept in the backoff.
+		detail := "code " + exitCode(st.ExitCode, st.Backoff.LastExitCode)
+		if st.ExitReason != "" {
+			detail += ", " + st.ExitReason
+		}
+		if msg := cmp.Or(st.ExitMessage, st.Backoff.LastExitMessage); msg != "" {
+			detail += ": " + strings.TrimSpace(msg)
+		}
+
+		return status.Errorf(codes.Aborted, "mount pod %s exited (%s), %d failures in a row: restarting %s",
+			st.Name, detail, st.Backoff.ConsecutiveFailures, next)
 	default:
 		return status.Errorf(codes.Aborted, "mount pod %s is %s", st.Name, st.Phase)
 	}
@@ -458,9 +542,10 @@ func (s *NodeServer) checkStaged(volumeID, staging string) error {
 			"the node plugin: check that the node plugin mounts %s with mountPropagation Bidirectional", volumeID,
 			staging, path.Join(s.Pods.Config().KubeletDir, "plugins"))
 	}
-	if _, corrupted, err := s.Mounter.State(staging); err != nil || corrupted {
-		return status.Errorf(codes.Internal, "staging volume %s: the mount on %s does not answer (corrupted: %t): %v",
-			volumeID, staging, corrupted, err)
+	if _, corrupted, err := s.mountState(staging); err != nil || corrupted {
+		// Unavailable: a mount that hangs or just died may answer at the next attempt.
+		return status.Errorf(codes.Unavailable, "staging volume %s: the mount on %s does not answer: %s", volumeID,
+			staging, errOrDead(err))
 	}
 
 	return nil
@@ -479,9 +564,17 @@ func (s *NodeServer) NodeUnstageVolume(
 	if volumeID == "" || staging == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume ID and staging path are required")
 	}
-	defer s.locks.Lock(volumeID)()
+	unlock, err := s.lockVolume(ctx, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	s.markBusy(volumeID)
-	defer func() { s.clearBusy(volumeID, err) }()
+	defer func() {
+		if err == nil {
+			s.busy.Delete(volumeID)
+		}
+	}()
 
 	// kubelet unpublishes every target path first. A bind left behind keeps the mount process from
 	// unmounting: it is killed at the end of its grace period, and the dead mount unmounted below.
@@ -491,6 +584,10 @@ func (s *NodeServer) NodeUnstageVolume(
 	}
 	st, err := s.Pods.Delete(ctx, s.NodeID, volumeID)
 	if err != nil {
+		// The pod may be released already (its Secrets failed to go): the next call finds it absent,
+		// so its exit is reported now, once.
+		s.reportExitEarly(ctx, st)
+
 		return nil, status.Errorf(codes.Unavailable, "stopping the mount pod of volume %s: %v", volumeID, err)
 	}
 	if st.Phase == mountpod.PhaseTerminating {
@@ -500,6 +597,7 @@ func (s *NodeServer) NodeUnstageVolume(
 	s.reportExit(ctx, st)
 	// An explicit unstage ends a give-up: the next stage, if any, tries anew.
 	s.gaveUp.Delete(volumeID)
+	s.cappedReported.Delete(volumeID)
 	s.Pods.Forget(volumeID)
 	if err := s.Mounter.Unpublish(staging); err != nil {
 		return nil, status.Errorf(codes.Internal, "unmounting %s: %v", staging, err)
@@ -639,6 +737,9 @@ func (s *NodeServer) NodePublishVolume(
 	if source == "" || target == "" || req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume ID, staging and target paths are required")
 	}
+	if req.GetVolumeCapability() == nil || !isSupportedCapability(req.GetVolumeCapability()) {
+		return nil, status.Error(codes.InvalidArgument, "only filesystem volumes are supported")
+	}
 	if err := s.checkSharedMount(ctx, req); err != nil {
 		return nil, err
 	}
@@ -652,16 +753,55 @@ func (s *NodeServer) NodePublishVolume(
 	if err := s.Mounter.BindMount(source, target, req.GetReadonly()); err != nil {
 		return nil, status.Errorf(codes.Internal, "publishing volume: %v", err)
 	}
+	if err := s.checkPublished(req.GetVolumeId(), source, target); err != nil {
+		return nil, err
+	}
 
 	return &csi.NodePublishVolumeResponse{}, nil
+}
+
+// checkPublished checks that target is bound to the volume's live mount: a mount process that
+// ended between repairStaging and the bind left the bare staging directory (bound instead, and
+// unmounted again here) or a dead mount there. Unavailable then: kubelet retries the publish, which
+// repairs the staging mount first.
+func (s *NodeServer) checkPublished(volumeID, source, target string) error {
+	infos, err := s.mountInfo()
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "publishing volume %s: reading the mount table: %v", volumeID, err)
+	}
+	top, ok := topMount(infos, target)
+	if ok && top.Source != mountSource(volumeID) {
+		if err := s.Mounter.Unmount(target); err != nil {
+			klog.Warningf("NodePublishVolume: unmounting the bare bind of %s on %s: %v", source, target, err)
+		}
+	}
+	if !ok || top.Source != mountSource(volumeID) {
+		return status.Errorf(codes.Unavailable, "publishing volume %s: its mount on %s went away during the "+
+			"publish: its mount pod is being restarted", volumeID, source)
+	}
+	if _, corrupted, err := s.mountState(target); err != nil || corrupted {
+		return status.Errorf(codes.Unavailable, "publishing volume %s: its mount on %s stopped answering during "+
+			"the publish (%s): its mount pod is being restarted", volumeID, source, errOrDead(err))
+	}
+
+	return nil
+}
+
+// errOrDead describes why a mount does not answer: the error checking it, or a dead mount.
+func errOrDead(err error) string {
+	if err != nil {
+		return err.Error()
+	}
+
+	return "transport endpoint is not connected"
 }
 
 func (s *NodeServer) NodeUnpublishVolume(
 	_ context.Context, req *csi.NodeUnpublishVolumeRequest,
 ) (*csi.NodeUnpublishVolumeResponse, error) {
 	target := req.GetTargetPath()
-	if target == "" {
-		return nil, status.Error(codes.InvalidArgument, "target path is required")
+	if req.GetVolumeId() == "" || target == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume ID and target path are required")
 	}
 
 	if err := s.Mounter.Unpublish(target); err != nil {
@@ -674,51 +814,62 @@ func (s *NodeServer) NodeUnpublishVolume(
 func (s *NodeServer) NodeGetVolumeStats(
 	ctx context.Context, req *csi.NodeGetVolumeStatsRequest,
 ) (*csi.NodeGetVolumeStatsResponse, error) {
-	volumeID, path := req.GetVolumeId(), req.GetVolumePath()
-	if volumeID == "" || path == "" {
+	volumeID, volumePath := req.GetVolumeId(), req.GetVolumePath()
+	if volumeID == "" || volumePath == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume ID and volume path are required")
 	}
-	mounted, corrupted, err := s.Mounter.State(path)
+	mounted, corrupted, err := s.mountState(volumePath)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "checking %s: %v", path, err)
+		return nil, status.Errorf(codes.Internal, "checking %s: %v", volumePath, err)
 	}
 	if !mounted {
-		return nil, status.Errorf(codes.NotFound, "volume %s is not mounted at %s", volumeID, path)
+		return nil, status.Errorf(codes.NotFound, "volume %s is not mounted at %s", volumeID, volumePath)
 	}
 	condition := s.volumeCondition(ctx, volumeID)
 	if corrupted {
 		return &csi.NodeGetVolumeStatsResponse{VolumeCondition: &csi.VolumeCondition{
 			Abnormal: true, Message: fmt.Sprintf("the mount at %s is dead (transport endpoint is not connected): "+
-				"the node plugin remounts it; %s", path, condition.GetMessage()),
+				"the node plugin remounts it; %s", volumePath, condition.GetMessage()),
 		}}, nil
 	}
 	var fs unix.Statfs_t
-	if err := unix.Statfs(path, &fs); err != nil {
+	if err := unix.Statfs(volumePath, &fs); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, status.Errorf(codes.NotFound, "%s: %v", path, err)
+			return nil, status.Errorf(codes.NotFound, "%s: %v", volumePath, err)
 		}
 
 		return &csi.NodeGetVolumeStatsResponse{VolumeCondition: &csi.VolumeCondition{
-			Abnormal: true, Message: fmt.Sprintf("statfs %s: %v", path, err),
+			Abnormal: true, Message: fmt.Sprintf("statfs %s: %v", volumePath, err),
 		}}, nil
 	}
-	bsize := uint64(fs.Bsize) //nolint:gosec // G115: a block size is positive
 
-	return &csi.NodeGetVolumeStatsResponse{
-		Usage: []*csi.VolumeUsage{
-			{
-				Unit:      csi.VolumeUsage_BYTES,
-				Total:     toInt64(fs.Blocks * bsize),
-				Available: toInt64(fs.Bavail * bsize),
-				Used:      toInt64((fs.Blocks - fs.Bfree) * bsize),
-			},
-			{
-				Unit: csi.VolumeUsage_INODES, Total: toInt64(fs.Files), Available: toInt64(fs.Ffree),
-				Used: toInt64(fs.Files - fs.Ffree),
-			},
+	return &csi.NodeGetVolumeStatsResponse{Usage: volumeUsage(&fs), VolumeCondition: condition}, nil
+}
+
+// volumeUsage converts a statfs. A FUSE filesystem reports what its process says: a free count
+// above the total (a quota lowered, a count not updated yet) is used = 0, not a wrapped uint64.
+func volumeUsage(fs *unix.Statfs_t) []*csi.VolumeUsage {
+	bsize := uint64(fs.Bsize) //nolint:gosec // G115: a block size is positive
+	used := func(total, free, unit uint64) int64 {
+		if free >= total {
+			return 0
+		}
+
+		return toInt64((total - free) * unit)
+	}
+
+	return []*csi.VolumeUsage{
+		{
+			Unit:      csi.VolumeUsage_BYTES,
+			Total:     toInt64(fs.Blocks * bsize),
+			Available: toInt64(fs.Bavail * bsize),
+			Used:      used(fs.Blocks, fs.Bfree, bsize),
 		},
-		VolumeCondition: condition,
-	}, nil
+		{
+			Unit: csi.VolumeUsage_INODES, Total: toInt64(fs.Files), Available: toInt64(fs.Ffree),
+			Used: used(fs.Files, fs.Ffree, 1),
+		},
+	}
 }
 
 func toInt64(v uint64) int64 {

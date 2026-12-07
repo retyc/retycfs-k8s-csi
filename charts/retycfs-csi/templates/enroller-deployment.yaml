@@ -13,6 +13,9 @@ spec:
   replicas: 1
   strategy:
     type: Recreate
+    # Explicit null: clears the rollingUpdate an older release left on the live object (server-side
+    # apply keeps it, and the API refuses it next to type Recreate).
+    rollingUpdate: null
   selector:
     matchLabels:
       {{- include "retycfs-csi.selectorLabels" . | nindent 6 }}
@@ -36,7 +39,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.enroller.priorityClassName }}
-      priorityClassName: {{ . }}
+      priorityClassName: {{ . | quote }}
       {{- end }}
       {{- with .Values.enroller.hostAliases }}
       hostAliases:
@@ -56,9 +59,9 @@ spec:
             - --mode=enroller
             - --http-endpoint=:{{ .Values.healthPort }}
             {{- with .Values.identity.organizationID }}
-            - --default-organization-id={{ . }}
+            - {{ printf "--default-organization-id=%s" . | quote }}
             {{- end }}
-            - --cluster-name={{ .Values.identity.clusterName }}
+            - {{ printf "--cluster-name=%s" .Values.identity.clusterName | quote }}
             - -v={{ .Values.logLevel }}
             {{- range .Values.enroller.extraArgs }}
             - {{ . | quote }}

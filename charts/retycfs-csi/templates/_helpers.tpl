@@ -95,21 +95,6 @@ Where the driver reads the cluster-wide identity (--identity-dir, its default).
 {{- end }}
 
 {{/*
-Fails on the values of the token identity, removed: a forgotten one must not leave a release
-without the identity it expects.
-*/}}
-{{- define "retycfs-csi.validate" -}}
-{{- if hasKey .Values "credentials" }}
-{{- fail "credentials.* is gone (RETYC_TOKEN, RETYC_KEY_PASSPHRASE): the driver enrolls a Retyc machine account instead, set identity.organizationID (see NOTES)" }}
-{{- end }}
-{{- range .Values.storageClasses }}
-{{- if hasKey . "tenantSecretName" }}
-{{- fail (printf "storageClasses[%s].tenantSecretName is gone: set tenant: true (the Secret is retycfs-identity-<namespace>, made by the enroller)" .name) }}
-{{- end }}
-{{- end }}
-{{- end }}
-
-{{/*
 True when at least one StorageClass uses per-namespace identities.
 */}}
 {{- define "retycfs-csi.usesTenantSecrets" -}}
@@ -158,12 +143,44 @@ shows on the RetycIdentity, not on the driver, so that `helm install --wait` doe
 {{- end }}
 
 {{/*
-"true" when csi-provisioner and csi-resizer run with --leader-election: more than one controller
-replica, or the flag set by hand in either sidecar's extraArgs.
+"true" when the extraArgs of a sidecar carry the leader election flag themselves (`--leader-election`
+or `-leader-election`, bare or with a value; not `--leader-election-namespace` and the like): the
+chart then adds none.
+*/}}
+{{- define "retycfs-csi.hasLeaderElectionArg" -}}
+{{- $has := false }}
+{{- range . }}
+{{- if or (eq . "--leader-election") (eq . "-leader-election") (hasPrefix "--leader-election=" .) (hasPrefix "-leader-election=" .) }}
+{{- $has = true }}
+{{- end }}
+{{- end }}
+{{- $has }}
+{{- end }}
+
+{{/*
+"true" when a sidecar runs with leader election: its own extraArgs decide when they carry the flag
+(on unless the value is `false` or `0`, whatever the case), else more than one controller replica.
+Takes a dict: args (the sidecar's extraArgs) and replicas.
+*/}}
+{{- define "retycfs-csi.sidecarLeaderElection" -}}
+{{- $on := gt (int .replicas) 1 }}
+{{- range .args }}
+{{- if or (eq . "--leader-election") (eq . "-leader-election") }}
+{{- $on = true }}
+{{- else if or (hasPrefix "--leader-election=" .) (hasPrefix "-leader-election=" .) }}
+{{- $on = not (has (lower (regexReplaceAll "^-+leader-election=" . "")) (list "false" "0")) }}
+{{- end }}
+{{- end }}
+{{- $on }}
+{{- end }}
+
+{{/*
+"true" when csi-provisioner or csi-resizer runs with leader election (the Role on leases is then
+rendered).
 */}}
 {{- define "retycfs-csi.leaderElection" -}}
 {{- $c := .Values.controller }}
-{{- or (gt (int $c.replicas) 1) (has "--leader-election" $c.provisioner.extraArgs) (has "--leader-election" $c.resizer.extraArgs) }}
+{{- or (eq (include "retycfs-csi.sidecarLeaderElection" (dict "args" $c.provisioner.extraArgs "replicas" $c.replicas)) "true") (eq (include "retycfs-csi.sidecarLeaderElection" (dict "args" $c.resizer.extraArgs "replicas" $c.replicas)) "true") }}
 {{- end }}
 
 {{/*

@@ -12,6 +12,17 @@ metadata:
     app.kubernetes.io/component: controller
 spec:
   replicas: {{ .Values.controller.replicas }}
+  {{- if le (int .Values.controller.replicas) 1 }}
+  # A single replica has no leader election: a rolling update would run two provisioners at once
+  # (the old pod and the new one). Replaced rather than rolled; with several replicas, leader
+  # election makes sure only one acts, and the default RollingUpdate keeps the controller available.
+  strategy:
+    type: Recreate
+    # Explicit null: a release published without any strategy left the API server's defaulted
+    # rollingUpdate on the live object, and a server-side apply (Helm 4, Flux, Argo) would keep it,
+    # which the API refuses next to type Recreate.
+    rollingUpdate: null
+  {{- end }}
   selector:
     matchLabels:
       {{- include "retycfs-csi.selectorLabels" . | nindent 6 }}
@@ -38,7 +49,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.controller.priorityClassName }}
-      priorityClassName: {{ . }}
+      priorityClassName: {{ . | quote }}
       {{- end }}
       {{- with .Values.controller.hostAliases }}
       hostAliases:
@@ -55,9 +66,9 @@ spec:
           args:
             - --csi-address=/csi/csi.sock
             - --extra-create-metadata
-            # CreateVolume runs several CLI calls; csi-provisioner's own default is 10s.
+            # CreateVolume makes several calls to the Retyc API; csi-provisioner's own default is 10s.
             - --timeout=60s
-            {{- if and (eq (include "retycfs-csi.leaderElection" .) "true") (not (has "--leader-election" .Values.controller.provisioner.extraArgs)) }}
+            {{- if and (eq (include "retycfs-csi.sidecarLeaderElection" (dict "args" .Values.controller.provisioner.extraArgs "replicas" .Values.controller.replicas)) "true") (ne (include "retycfs-csi.hasLeaderElectionArg" .Values.controller.provisioner.extraArgs) "true") }}
             - --leader-election
             {{- end }}
             {{- range .Values.controller.provisioner.extraArgs }}
@@ -77,10 +88,10 @@ spec:
           imagePullPolicy: {{ .Values.controller.resizer.image.pullPolicy }}
           args:
             - --csi-address=/csi/csi.sock
-            # Each call runs `retyc space set` (token refresh, API round-trips): 10 s by default is short.
+            # Each call goes through the Retyc API (token refresh, round-trips): 10 s by default is short.
             - --resize-timeout=60s
             - --modify-timeout=60s
-            {{- if and (eq (include "retycfs-csi.leaderElection" .) "true") (not (has "--leader-election" .Values.controller.resizer.extraArgs)) }}
+            {{- if and (eq (include "retycfs-csi.sidecarLeaderElection" (dict "args" .Values.controller.resizer.extraArgs "replicas" .Values.controller.replicas)) "true") (ne (include "retycfs-csi.hasLeaderElectionArg" .Values.controller.resizer.extraArgs) "true") }}
             - --leader-election
             {{- end }}
             {{- range .Values.controller.resizer.extraArgs }}
@@ -123,7 +134,7 @@ spec:
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
           env:
-            # The CLI's home (its configuration and state), in memory: the root filesystem is read-only.
+            # Home of the process, in memory: the root filesystem is read-only.
             - name: HOME
               value: /tmp
             {{- with .Values.controller.extraEnv }}
@@ -137,7 +148,8 @@ spec:
             - name: socket-dir
               mountPath: /csi
             {{- include "retycfs-csi.identityVolumeMount" . | nindent 12 }}
-            # Each retyc call gets the identity's keys in a 0700 directory here: memory, never disk.
+            # Scratch space of the driver, in memory (the root filesystem is read-only). The identities' keys
+            # stay in the driver's memory: no file of an identity is written here.
             - name: tmp
               mountPath: /tmp
             {{- with .Values.controller.extraVolumeMounts }}

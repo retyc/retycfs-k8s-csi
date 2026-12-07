@@ -85,8 +85,7 @@ func FromSecrets(secrets map[string]string) (*Credentials, error) {
 	}
 
 	return nil, fmt.Errorf("credentials secret holds none of %s, %s, %s: a machine account from `retyc machine "+
-		"enroll` is expected (RETYC_TOKEN and RETYC_KEY_PASSPHRASE are no longer supported)",
-		ClientKeyFile, AgeKeyFile, MachineFile)
+		"enroll` is expected", ClientKeyFile, AgeKeyFile, MachineFile)
 }
 
 // FromData keeps the identity files of a Secret's data, or returns nil when it holds none.
@@ -124,7 +123,8 @@ func FromDir(dir string) (*Credentials, error) {
 	return FromData(data), nil
 }
 
-// Complete reports whether the CLI can run with the identity: the keys and machine.json. Without
+// Complete reports whether the identity can call Retyc, from the driver or from a mount pod's CLI:
+// the keys and machine.json. Without
 // machine.json only, the enrollment awaits an administrator's approval: the error wraps ErrPending
 // and names the fingerprint to compare when it is known.
 func (c *Credentials) Complete() error {
@@ -152,7 +152,8 @@ func (c *Credentials) Complete() error {
 }
 
 // fingerprint is the enrollment's fingerprint, from enrollment.json or k8s.json, "" if neither
-// records it (the CLI's enrollment.json does not, as of retyc-cli 1.5).
+// records it (the enrollment.json the Retyc library writes does not, as of retyc-cli core 1.7: the
+// enroller's k8s.json does).
 func (c *Credentials) fingerprint() string {
 	for _, name := range []string{EnrollmentFile, K8sFile} {
 		var v struct {
@@ -206,29 +207,6 @@ func (c *Credentials) MachineFiles() map[string][]byte {
 	return out
 }
 
-// Materialize writes the files the CLI reads into dir, created 0700 if needed, each 0600: the CLI
-// refuses a key file that others can access. An existing dir that group or others can access is
-// refused.
-func (c *Credentials) Materialize(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("creating identity directory: %w", err)
-	}
-	st, err := os.Stat(dir)
-	if err != nil {
-		return fmt.Errorf("identity directory: %w", err)
-	}
-	if st.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("identity directory %s has mode %04o, want 0700", dir, st.Mode().Perm())
-	}
-	for name, v := range c.MachineFiles() {
-		if err := os.WriteFile(filepath.Join(dir, name), v, 0o600); err != nil {
-			return fmt.Errorf("writing identity file %s: %w", name, err)
-		}
-	}
-
-	return nil
-}
-
 // Modes of an identity (k8s.json): one for the whole cluster, or one per tenant namespace.
 const (
 	ModeCluster = "cluster"
@@ -244,16 +222,22 @@ type K8sInfo struct {
 	// namespace from a later one of the same name.
 	Namespace    string `json:"namespace,omitempty"`
 	NamespaceUID string `json:"namespaceUID,omitempty"`
-	// ClusterUID is the value sent as `retyc machine enroll --cluster-uid`: the UID of kube-system
-	// for the cluster identity, the UID of the tenant's namespace for a tenant one.
+	// ClusterUID is the cluster UID sent with the enrollment (`--cluster-uid` of `retyc machine
+	// enroll`): the UID of kube-system for the cluster identity, of the tenant's namespace for a
+	// tenant one.
 	ClusterUID string `json:"clusterUID,omitempty"`
 	// Fingerprint is the one the enrollment printed (pending event), for the administrator to
 	// compare while it awaits approval.
 	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
-// K8s returns the identity's k8s.json, nil when it has none (an identity enrolled by hand).
+// K8s returns the identity's k8s.json, nil when it has none (an identity enrolled by hand). A nil
+// identity has none either: FromData returns nil for a Secret without any identity file, and its
+// callers chain K8s onto it.
 func (c *Credentials) K8s() (*K8sInfo, error) {
+	if c == nil {
+		return nil, nil //nolint:nilnil // no identity, no k8s.json: a valid outcome
+	}
 	raw, ok := c.Files[K8sFile]
 	if !ok {
 		return nil, nil //nolint:nilnil // no k8s.json is a valid outcome

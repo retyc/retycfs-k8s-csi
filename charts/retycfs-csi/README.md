@@ -43,20 +43,20 @@ The pods are ready without waiting for it (`helm install --wait` returns): until
 and the claims of the cluster-wide classes wait, with an Event that gives the fingerprint. Without `identity.organizationID`, the driver runs with no
 cluster-wide identity: the StorageClasses without `tenant: true` are not installed, and only per-namespace identities
 are served. A tenant namespace applies its own `RetycIdentity` (`name: default`, optional `spec.organizationID`) and has
-it approved; see [Identities](../../doc/configuration.md#identities).
+it approved; see [Identities](https://github.com/retyc/retycfs-k8s-csi/blob/master/doc/configuration.md#identities).
 
-The chart installs the `CSIDriver`, the `RetycIdentity` CRD (kept on uninstall, see [Uninstall](../../doc/configuration.md#uninstall)), RBAC, the controller `Deployment`, the
-enroller `Deployment`, the node `DaemonSet`, the mount pods' configuration, two `ValidatingAdmissionPolicy` (the claims'
-`csi.retycfs.com/*` annotations, and the identities' Secrets) and up to three StorageClasses (`retycfs-rwx`,
+The chart installs the `CSIDriver`, the `RetycIdentity` CRD (kept on uninstall, see [Uninstall](https://github.com/retyc/retycfs-k8s-csi/blob/master/doc/configuration.md#uninstall)), RBAC, the controller `Deployment`, the
+enroller `Deployment`, the node `DaemonSet`, the mount pods' configuration, three `ValidatingAdmissionPolicy` (the claims'
+`csi.retycfs.com/*` annotations, the identities' Secrets, and the node plugin's service account) and up to three StorageClasses (`retycfs-rwx`,
 `retycfs-rwx-retain`, `retycfs-rwx-tenant`). Each staged volume runs in a privileged mount pod
 (`retyc fs mount`) in the release namespace. Restarting the node plugin
 cuts no mount. Every claim needs the `csi.retycfs.com/uid` annotation: the files belong to that UID, and only pods running
-as it can write. See [PVC annotations](../../doc/configuration.md#pvc-annotations) for the others.
+as it can write. See [PVC annotations](https://github.com/retyc/retycfs-k8s-csi/blob/master/doc/configuration.md#pvc-annotations) for the others.
 
 Uninstall: delete the PVCs/PVs, then `kubectl delete retycidentity --all -A` and wait for them to disappear, and only then
 `helm uninstall`. Each `RetycIdentity` has the finalizer `csi.retycfs.com/identity`, which only the enroller removes: without
 it they stay `Terminating`. Full procedure, including the Retyc side and the manual finalizer removal:
-[Uninstall](../../doc/configuration.md#uninstall).
+[Uninstall](https://github.com/retyc/retycfs-k8s-csi/blob/master/doc/configuration.md#uninstall).
 
 **StatefulSets**: put `csi.retycfs.com/uid` in the `volumeClaimTemplates` (`metadata.annotations`). Without it, the
 admission policy refuses each claim the StatefulSet controller creates, and the controller retries in a loop: the
@@ -69,34 +69,38 @@ StatefulSet's pods stay `Pending` and its events repeat the refusal.
 | `image.repository` | `ghcr.io/retyc/retycfs-k8s-csi` | Driver image (Docker Hub mirror: `retyc/retycfs-k8s-csi`) |
 | `image.tag` | `""` | Overrides the image tag; defaults to the chart's `appVersion` |
 | `image.pullPolicy` | `IfNotPresent` | |
-| `imagePullSecrets` | `[]` | Pull secrets for the driver image, both components (only for a private mirror) |
+| `imagePullSecrets` | `[]` | Pull secrets for the driver image, in the controller, the node plugin and the enroller (only for a private mirror) |
+| `nameOverride` / `fullnameOverride` | `""` | Override the chart's name, or the whole prefix of the names of the resources (default `<release>-retycfs-csi`) |
 | `identity.organizationID` | `""` | UUID of the Retyc organization of the cluster-wide identity. Set, the enroller creates the `RetycIdentity` `default` of the release namespace (Secret `retycfs-identity`) and the classes without `tenant` are installed. Also the organization of tenant `RetycIdentity` without `spec.organizationID` |
 | `identity.clusterName` | `kubernetes` | Prefix of the machines' default display name in Retyc, `<clusterName>/<namespace>` |
 | `storageClasses` | three classes | `name`, `reclaimPolicy`, `volumeBindingMode`, `isDefault`, `annotations`, `tenant`. All allow expansion; `tenant: true` uses the Secret `retycfs-identity-<claim namespace>` of the release namespace; a class without it is only installed with `identity.organizationID` |
 | `rbac.create` | `true` | Create the ClusterRoles/Roles and bindings, and the roles aggregated to `edit`/`admin` (write) and `view` (read) on `RetycIdentity` |
 | `serviceAccount.controller.*` / `serviceAccount.node.*` / `serviceAccount.enroller.*` | create | `create`, `name`, `annotations`. The identity Secrets policy lets only the enroller's service account write the identities' Secrets |
 | `extraObjects` | `[]` | Extra manifests rendered as templates (see values.yaml for NetworkPolicy examples) |
-| `healthPort` | `9808` | `/healthz`, `/readyz` and `/metrics` port of the driver containers |
-| `metrics.podMonitor.enabled` | `false` | Create two Prometheus Operator `PodMonitor`s: both driver components, and the mount pods (port `metrics`, 9567) |
+| `healthPort` | `9808` | `/healthz`, `/readyz` and `/metrics` port of the driver containers (controller, node plugin and enroller) |
+| `metrics.podMonitor.enabled` | `false` | Create two Prometheus Operator `PodMonitor`s: the three driver components (controller, node plugin, enroller), and the mount pods (port `metrics`, 9567) |
 | `metrics.podMonitor.namespace` / `labels` | `""` / `{}` | Where to create them, and labels your Prometheus selects on |
-| `metrics.podMonitor.interval` / `scrapeTimeout` / `relabelings` / `metricRelabelings` | Prometheus defaults | Scrape settings, shared by both |
+| `metrics.podMonitor.interval` / `scrapeTimeout` / `relabelings` / `metricRelabelings` | Prometheus defaults | Scrape settings, shared by the two |
 | `logLevel` | `2` | klog verbosity |
-| `probes.liveness` / `probes.readiness` | see values | Probe timings, shared by both components |
-| `controller.replicas` | `1` | Above 1, `--leader-election` is added to csi-provisioner and csi-resizer (with a Role on leases) |
-| `controller.resources` | requests `cpu: 10m`, `memory: 64Mi`; limits `memory: 512Mi` | Driver container resources (it runs the `retyc` CLI for each provisioning call) |
+| `probes.liveness` / `probes.readiness` | see values | Probe timings, shared by the controller, the node plugin and the enroller |
+| `controller.replicas` | `1` | Above 1, `--leader-election` is added to csi-provisioner and csi-resizer (with a Role on leases); at 1, the Deployment uses the `Recreate` strategy (never two active provisioners) |
+| `controller.resources` | requests `cpu: 10m`, `memory: 64Mi`; limits `memory: 512Mi` | Driver container resources |
 | `controller.provisioner.image.*` / `controller.resizer.image.*` | `csi-provisioner:v6.3.0` / `csi-resizer:v2.3.0` | Sidecar images |
+| `controller.extraArgs` | `[]` | Extra arguments for the driver container |
 | `controller.provisioner.extraArgs` / `controller.resizer.extraArgs` | `[]` | Extra sidecar arguments |
+| `controller.provisioner.resources` / `controller.resizer.resources` | requests `cpu: 10m`, `memory: 32Mi`; limits `memory: 128Mi` | Resources of the two sidecars |
 | `controller.extraEnv` | `[]` | Extra environment for the driver container (e.g. `HTTPS_PROXY`, `NO_PROXY`) |
 | `controller.extraVolumes` / `controller.extraVolumeMounts` | `[]` | Extra volumes for the driver container (e.g. a private CA bundle) |
 | `controller.hostAliases` | `[]` | Extra `/etc/hosts` entries |
 | `controller.podSecurityContext` / `controller.securityContext` | non-root (65532, `fsGroup`), no capability, read-only root filesystem | Security contexts of the controller pods and of their three containers; `null` goes back to root |
 | `controller.{podAnnotations,podLabels,nodeSelector,tolerations,affinity,topologySpreadConstraints,priorityClassName}` | | Scheduling (anti-affinity example in values.yaml) |
-| `enroller.resources` | requests `cpu: 10m`, `memory: 32Mi`; limits `memory: 256Mi` | Enroller container resources (one `retyc machine enroll` process per pending enrollment) |
+| `enroller.resources` | requests `cpu: 10m`, `memory: 32Mi`; limits `memory: 256Mi` | Enroller container resources |
 | `enroller.extraArgs` / `extraEnv` / `extraVolumes` / `extraVolumeMounts` / `hostAliases` | `[]` | Same as the controller's (egress proxy, private CA bundle...) |
 | `enroller.{podAnnotations,podLabels,nodeSelector,tolerations,affinity,priorityClassName}` | | Scheduling; one replica |
 | `node.kubeletDir` | `/var/lib/kubelet` | Kubelet root on the nodes |
 | `node.resources` | requests `cpu: 10m`, `memory: 32Mi`; limits `memory: 128Mi` | The node plugin runs no retyc process |
 | `node.registrar.image.*` | `csi-node-driver-registrar:v2.17.0` | Sidecar image |
+| `node.registrar.resources` | requests `cpu: 10m`, `memory: 16Mi`; limits `memory: 64Mi` | Resources of the sidecar |
 | `node.extraArgs` / `node.extraEnv` | `[]` | Extra arguments and environment for the driver container |
 | `node.extraVolumes` / `node.extraVolumeMounts` | `[]` | Extra volumes for the driver container |
 | `node.updateStrategy` | `RollingUpdate`, `maxUnavailable: 1` | |
@@ -104,7 +108,7 @@ StatefulSet's pods stay `Pending` and its events repeat the refusal.
 | `mount.image.*` | `ghcr.io/retyc/retyc-cli:v1.7.1` | Mount pods' image; must match the `retyc-cli/core` version in go.mod (checked in CI) |
 | `mount.imagePullSecrets` | `[]` | Pull secrets of the retyc-cli image |
 | `mount.extraEnv` / `mount.hostAliases` | `[]` | Extra environment (after the driver's) and `/etc/hosts` entries of the mount pods |
-| `mount.hostPID` | `false` | Share the host PID namespace (diagnosis only) |
+| `mount.hostPID` | `false` | Run the mount pods in the host PID namespace; not a recommended setup (exposes every process of the node, forbidden by the Pod Security Standards from `baseline` on) |
 | `mount.resources` | requests `cpu: 50m`, `memory: 96Mi`; limit `memory: 384Mi` | Default resources, overridden per claim by the `csi.retycfs.com/mount-*` annotations |
 | `mount.maxResources` | `{}` (requests `cpu: 2`, `memory: 4Gi`; limit `memory: 8Gi`) | Ceilings of the `csi.retycfs.com/mount-*` annotations: refused above by the admission policy, lowered to the ceiling by the driver |
 | `mount.drainTimeout` | `5m` | Time a stopping mount pod gets to send its pending writes |
@@ -131,16 +135,16 @@ driver still refuses an invalid claim at provisioning or at mount).
 The generated password relies on Helm's `lookup`, which returns nothing outside `helm install`/`upgrade`: each render
 would generate a new one, while the Redis StatefulSet keeps the former one.
 
+## Per-tenant identities
+
+A StorageClass entry with `tenant: true` resolves the Secret `retycfs-identity-<claim namespace>` of the release
+namespace for provisioning, expansion and mounting, through the standard `csi.storage.k8s.io/*-secret-*` parameters. That
+Secret is written by the enroller from the `RetycIdentity` `default` of the claim's namespace; the tenant cannot read it.
+Use `reclaimPolicy: Retain` on such classes. Details: [Identities](https://github.com/retyc/retycfs-k8s-csi/blob/master/doc/configuration.md#identities).
+
 ## Releasing a chart version
 
 The chart is published by the `Chart` workflow when `Chart.yaml` changes on `master`: bump `version` (the chart)
 and, when it should ship a new driver, `appVersion` to an image tag that exists (a `v*` release of this repository).
 chart-releaser then creates the `retycfs-csi-<version>` GitHub release with the package, refreshes `index.yaml` on
 the `gh-pages` branch, and the same package is pushed to `oci://ghcr.io/retyc/charts`.
-
-## Per-tenant identities
-
-A StorageClass entry with `tenant: true` resolves the Secret `retycfs-identity-<claim namespace>` of the release
-namespace for provisioning, expansion and mounting, through the standard `csi.storage.k8s.io/*-secret-*` parameters. That
-Secret is written by the enroller from the `RetycIdentity` `default` of the claim's namespace; the tenant cannot read it.
-Use `reclaimPolicy: Retain` on such classes. Details: [Identities](../../doc/configuration.md#identities).

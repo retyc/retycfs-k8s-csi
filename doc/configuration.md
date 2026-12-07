@@ -15,7 +15,7 @@ pod (see [architecture.md](architecture.md#settings-read-at-stage)). `csi.retycf
 |----------------------------------------|-------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `csi.retycfs.com/uid`                  | **yes**                 | integer, 0 to 4294967295 (`"0"` for root, written explicitly)                                                                                                        | owner UID of every file (`--uid`): the UID the pods must run as to write                                                                                                                                                             |
 | `csi.retycfs.com/gid`                  | no, defaults to the UID | integer                                                                                                                                                              | owner GID (`--gid`)                                                                                                                                                                                                                  |
-| `csi.retycfs.com/cache-ttl`            | no                      | positive Go duration (`30s`, `5m`, `1h30m`)                                                                                                                          | how long listings and names are cached (`--cache-ttl`); without it, the CLI's default (1 min)                                                                                                                                        |
+| `csi.retycfs.com/cache-ttl`            | no                      | strictly positive Go duration (`30s`, `5m`, `1h30m`; `0` is refused)                                                                                                                        | how long listings and names are cached (`--cache-ttl`); without it, the CLI's default (1 min)                                                                                                                                        |
 | `csi.retycfs.com/background-delete`    | no                      | `true` / `false`                                                                                                                                                     | `unlink` returns at once and the delete is sent afterwards (`--background-delete`): much faster `rm -r`, but a successful `rm` no longer proves the file is gone on the server, and deletes not sent at unstage count as lost writes |
 | `csi.retycfs.com/unsafe-write`         | no                      | `true` / `false`                                                                                                                                                     | the API acknowledges an upload before the chunk is stored (`--unsafe-write`): faster `close`, but a store that fails afterwards is reported to nobody                                                                                |
 | `csi.retycfs.com/read-only`            | no                      | `true` / `false`                                                                                                                                                     | mounts read-only whatever the identity's role (`--read-only`)                                                                                                                                                                        |
@@ -66,6 +66,11 @@ What to know:
 - With the **contributor** role, replacing a file by `rename` fails (`EACCES`): the "temporary file, then rename"
   pattern of editors and of many tools does not work.
 - Every `close` of a written file stores a version (see [VolumeAttributesClass](#volumeattributesclass-versioning)).
+- A `mount-*-request` above the limit given in the same claim is refused when the volume is created
+  (`InvalidArgument`). At stage, for a volume already provisioned (or a claim edited since), the mount pod never
+  fails on it: a request above its limit (the claim's, or the chart's `mount.resources` when the claim gives none) is
+  lowered to that limit, and any annotation above a `mount.maxResources` ceiling is lowered to the ceiling. Either way
+  the claim gets a `MountResourcesCapped` event, once per volume and again when what was asked changes.
 - **StatefulSets**: put the annotation in the `volumeClaimTemplates`, which is where the claims get it:
 
   ```yaml
@@ -83,8 +88,12 @@ What to know:
   ```
 
 - <a id="initial-members"></a>**Initial members.** Retyc is the source of truth for who can open a storage space. The
-  annotation is read **only when the driver creates the storage space** and is never applied again: changing it later, or
-  adopting an existing storage space, changes nothing. After that, manage the members in Retyc. An entry the driver cannot
+  annotation is read **only when the driver creates the storage space**: changing it later, or adopting an existing storage
+  space through a static PV, changes nothing. After that, manage the members in Retyc. One exception: a retry of
+  `CreateVolume` that finds the storage space of this same claim (the answer was lost, the controller restarted) lists
+  its members and adds the ones that are missing, the members already there keeping their role. It does so only when
+  the machine account owns the storage space; when the members cannot be listed, it adds none and the claim gets a
+  `Warning` event (`InitialMembers`). An entry the driver cannot
   add (a refusal of the API) does not fail the volume: the claim gets a `Warning` event
   (`InitialMembers`) and the driver does not retry. A claim whose list has no `admin` gets a `NoHumanAdmin` warning,
   see [Storage space lifecycle](#storage-space-lifecycle-and-ownership-transfer). A malformed value is refused at creation,
@@ -225,11 +234,11 @@ as `ReadWriteOnce`).
 ## Identities
 
 The driver holds no token and no passphrase. Each identity is a Retyc **machine account**, obtained by enrollment: the
-`enroller` (a separate Deployment, with its own service account) runs `retyc machine enroll` for every `RetycIdentity`,
-keeps the keys in a Secret of the driver's namespace and checks the machine regularly. No secret travels through the
+`enroller` (a separate Deployment, with its own service account) enrolls a machine account, through the Retyc library
+the driver links, for every `RetycIdentity`, keeps the keys in a Secret of the driver's namespace and checks the machine regularly. No secret travels through the
 chart, the values or the cluster's users.
 
-There are two kinds, the same object:
+There are two kinds of identity, both a `RetycIdentity`:
 
 |                             | Cluster-wide                                                                                        | Tenant                                                      |
 |-----------------------------|-----------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
@@ -243,7 +252,7 @@ There are two kinds, the same object:
 apiVersion: csi.retycfs.com/v1alpha1
 kind: RetycIdentity
 metadata:
-  name: default          # imposed: one per namespace
+  name: default          # required: one per namespace
   namespace: team-a
 spec: # optional
   organizationID: <Retyc organization UUID>
@@ -270,7 +279,7 @@ spec: # optional
       |---|---|
    | `PHASE` | `Pending`, `Approved`, `Refused`, `Denied`, `Expired`, `Rejected` or `Blocked` |
    | `FINGERPRINT` | the request's fingerprint, to compare before approving |
-   | `ACTIVE` | once approved, whether Retyc still accepts the machine (`False`: disabled or deleted there, checked every 5 minutes, every 30 s while `False`, at once when a mount pod exits with `77`) |
+   | `ACTIVE` | once approved, whether Retyc still accepts the machine (`False`: disabled or deleted there; checked every 5 minutes, again 30 s after a refusal then at growing intervals up to 5 minutes, and at once when a mount pod exits with `77`) |
    | `REASON` (`-o wide`) | why it is not active (`MachineRefused`: disabled or deleted in Retyc) |
    | `MACHINE` | the machine ID in Retyc, once approved |
    | `APPROVAL` (`-o wide`) | where an administrator approves |
@@ -294,22 +303,24 @@ spec: # optional
 |------------|----------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `Pending`  | request awaiting approval (it lives 15 minutes; the enroller sends a new one when it expires)                                    | approve it                                                                                                                                                                                                                            |
 | `Approved` | the machine is enrolled; the condition `Active` tells whether Retyc still accepts it                                             |                                                                                                                                                                                                                                       |
-| `Refused`  | the machine is enrolled, but Retyc refuses it (disabled or deleted there; `Active` is `False`, reason `MachineRefused`)          | disabled: enable it again in Retyc, the phase is `Approved` again within 30 s. Deleted: delete the `RetycIdentity` to enroll a new one                                                                                                |
+| `Refused`  | the machine is enrolled, but Retyc refuses it (disabled or deleted there; `Active` is `False`, reason `MachineRefused`)          | disabled: enable it again in Retyc, the phase is `Approved` again within 30 s to 5 minutes. Deleted: delete the `RetycIdentity` to enroll a new one                                                                                                |
 | `Expired`  | four requests in a row, 15 minutes each, went unanswered                                                                         | `kubectl -n <ns> annotate retycidentity default csi.retycfs.com/retry=$(date +%s) --overwrite` starts a new series                                                                                                                    |
 | `Denied`   | an administrator refused the request. Terminal                                                                                   | delete and recreate the `RetycIdentity`                                                                                                                                                                                               |
-| `Rejected` | no organization (`spec.organizationID` and `identity.organizationID` both empty), or Retyc refused the configuration (exit `78`) | no organization: set `identity.organizationID` on the chart (the next pass enrolls) or recreate the `RetycIdentity` with `spec.organizationID` (it cannot be added later). Configuration refused: fix it, then the `retry` annotation |
+| `Rejected` | no organization (`spec.organizationID` and `identity.organizationID` both empty), or the enrollment's parameters were refused, by Retyc or locally before any request (an organization that is not a UUID, a display name too long) | no organization: set `identity.organizationID` on the chart (the next pass enrolls) or recreate the `RetycIdentity` with `spec.organizationID` (it cannot be added later). Configuration refused: fix it, then the `retry` annotation |
 | `Blocked`  | the Secret of an older identity of that namespace, still used by PVs, is in the way (see below)                                  | see [Namespace deleted and recreated](#namespace-deleted-and-recreated)                                                                                                                                                               |
 
 `kubectl describe retycidentity default` and the namespace's Events carry the details. A tenant's PVC created before the
 approval stays `Pending`, with an Event giving the fingerprint to compare.
 
-The `Active` condition comes from `retyc auth status` run as the machine every 5 minutes, every 30 s while Retyc
-refuses it, and at once when a mount pod exits with `77`. A machine **disabled or
+The `Active` condition comes from an authentication as the machine, made by the enroller every 5 minutes, and at once
+when a mount pod exits with `77`. While Retyc refuses the machine, it is checked again 30 s after the first refusal;
+the delay then doubles at each consecutive refusal, up to 5 minutes; it starts over at 30 s once the machine is
+accepted again, or when the identity gets another machine. A machine **disabled or
 deleted in Retyc** sets `Active=False` (reason `MachineRefused`) and the phase `Refused`: its mounts fail with exit `77`. The machine cannot
 tell the two
 apart; an administrator can (Organization > Machines, or `retyc machine ls`). Disabled: once it is enabled again, the
-`RetycIdentity` is `Active` again within 30 s and the node plugins try its staged volumes again at once; a volume whose
-stage failed comes back at kubelet's next stage (up to about 2 minutes). 15 minutes at most without that signal. Deleted: delete the `RetycIdentity` to enroll a new one. Exit `78`
+`RetycIdentity` is `Active` again within 30 s to 5 minutes (the next check) and the node plugins try its staged volumes again at once; a volume whose
+stage failed comes back at kubelet's next stage (up to about 2 minutes). Without that signal, a give-up lasts 15 minutes at most. Deleted: delete the `RetycIdentity` to enroll a new one. Exit `78` of a mount pod
 is a configuration error
 (see [troubleshooting.md](troubleshooting.md#exit-codes-of-a-mount-pod)).
 
@@ -372,7 +383,11 @@ new object is `Blocked`. Delete those PVs (or their claims) to release it.
 
 ### Admission policy on the identities' Secrets
 
-The `<release>-identity-secrets` policy (`admissionPolicy.enabled`) lets only the enroller's service account create,
+In the names of the chart's resources, `<fullname>` is the release name followed by `-retycfs-csi`, or the release
+name alone when it already contains `retycfs-csi` (`fullnameOverride` replaces it): `retycfs-csi-pvc-annotations` for a
+release named `retycfs-csi`, `myrel-retycfs-csi-pvc-annotations` for one named `myrel`.
+
+The `<fullname>-identity-secrets` policy (`admissionPolicy.enabled`) lets only the enroller's service account create,
 update or delete Secrets of type `csi.retycfs.com/machine-identity` in the driver's namespace, or any Secret named
 `retycfs-identity` or `retycfs-identity-*` there whatever its type (the identities are found by that name), and the
 enroller write no other Secret than `retycfs-identity` and `retycfs-identity-*`. Members of `system:masters` and the namespace
@@ -383,7 +398,7 @@ policy too, and with it the only thing that keeps the node plugin's service acco
 
 ### Admission policy on the node plugin
 
-The `<release>-node-plugin` policy (`admissionPolicy.enabled`) bounds what the node plugin's service account does with
+The `<fullname>-node-plugin` policy (`admissionPolicy.enabled`) bounds what the node plugin's service account does with
 its Role in the driver's namespace, where it creates the mount pods and their Secrets. That service account only:
 
 - creates pods named `retycfs-mount-*`, on the node its own pod runs on, without a service account token
@@ -454,8 +469,10 @@ stays `Terminating`. Remove the identities first:
    ```
 
 4. **Uninstall the chart**: `helm uninstall <release> -n <driver-namespace>`.
-5. **Clean the driver namespace**: delete the remaining `retycfs-identity*` Secrets and, if wanted, the CRD
-   (`kubectl delete crd retycidentities.csi.retycfs.com`).
+5. **Clean the driver namespace**: delete the remaining `retycfs-identity*` Secrets and the CRD
+   (`kubectl delete crd retycidentities.csi.retycfs.com`). Deleting the CRD is optional only if you install the chart again
+   under the same release name in the same namespace: it keeps the Helm ownership annotations of its release, and a
+   release of another name or in another namespace fails on it (`invalid ownership metadata`) until it is deleted.
 6. **In Retyc**, disable and remove the machines (`retyc machine disable <machine-id>`,
    `retyc machine rm <machine-id>`).
 
@@ -474,7 +491,7 @@ The main ones; the full list is in the chart's README.
 | Value                       | Default      | Description                                                                                                                                                                                                                                                                                 |
 |-----------------------------|--------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `identity.organizationID`   | `""`         | UUID of the Retyc organization of the cluster-wide identity. Set, the enroller creates the `RetycIdentity` `default` of the release namespace, and `retycfs-rwx` and `retycfs-rwx-retain` are rendered. Also the organization of the tenants' `RetycIdentity` without `spec.organizationID` |
-| `identity.clusterName`      | `kubernetes` | prefix of the machines' default display name in Retyc, `<clusterName>/<namespace>`                                                                                                                                                                                                          |
+| `identity.clusterName`      | `kubernetes` | prefix of the machines' default display name in Retyc, `<clusterName>/<namespace>`: within the 63 characters of a name, it is the cluster name that is shortened, never the namespace (at most 61 characters, no `/`)                                                                                                                                                                                                        |
 | `enroller.*`                |              | the enroller's resources (32 MiB requested, 256 MiB limit), scheduling, `extraEnv`, `extraVolumes`, `hostAliases` and `extraArgs`                                                                                                                                                           |
 | `serviceAccount.enroller.*` | create       | the identity policy only lets this service account write the identities' Secrets                                                                                                                                                                                                            |
 
@@ -485,14 +502,15 @@ The enroller runs one replica, replaced rather than rolled (`Recreate`), non-roo
 keys of the enrollments under way only touch its in-memory `/tmp`. It needs HTTPS to `api.retyc.com` and
 `auth.retyc.com`, like the controller.
 
-Each enrollment awaiting approval stays pending in the enroller (about 30 MiB), for as long as its
-request lives. The enroller runs 6 at once (`--max-enrollments`): a `RetycIdentity` beyond that stays `Pending` with
-the message `waiting to enroll` until one is approved, denied, expired or deleted. With more identities to approve at
-the same time, raise both the bound and the memory limit, about 30 MiB each:
-`enroller.extraArgs: ["--max-enrollments=20"]` with `enroller.resources.limits.memory: 768Mi`.
+Each enrollment awaiting approval is a request the enroller polls the Retyc API about, for as long as the request
+lives (15 minutes). `--max-enrollments` bounds how many are polled at once: 6 by default, at least 1 (0 or less fails
+the start). A `RetycIdentity` beyond that stays `Pending` with the message `waiting to enroll` until one is approved,
+denied, expired or deleted. With more identities to approve at the same time, raise it:
+`enroller.extraArgs: ["--max-enrollments=20"]`.
 
-Never mount a `token.json` (from `retyc auth login`) into the driver pods: the CLI would use the token stored in its
-config directory.
+The enroller refuses to start when `identity.organizationID` (`--default-organization-id`) is not a UUID. The controller
+and the enroller refuse to start when `RETYC_API_BASE_URL` is an `http://` URL (outside a development build with
+`RETYC_INSECURE`).
 
 ### Mount pods
 
@@ -505,11 +523,11 @@ config directory.
 | `mount.drainTimeout`                            | `5m`                                                            | `--drain-timeout`: how long a stopping mount pod may take to send its pending writes; the pod's grace period is 10 s more                                                        |
 | `mount.spoolDir`                                | `/var/lib/retycfs-csi/spool`                                    | host directory of the spools, one subdirectory per volume, files in cleartext until sent                                                                                         |
 | `mount.priorityClassName`                       | `""` (`system-node-critical`)                                   |                                                                                                                                                                                  |
-| `mount.extraEnv`                                | `[]`                                                            | extra variables of the CLI, after the driver's: they can override `RETYC_*` settings such as `RETYC_API_BASE_URL` or `RETYC_API_CONCURRENCY_UPLOAD`                              |
+| `mount.extraEnv`                                | `[]`                                                            | extra variables of the mount pods' `retyc`, after the driver's: they can override `RETYC_*` settings such as `RETYC_API_BASE_URL` or `RETYC_API_CONCURRENCY_UPLOAD`                              |
 | `mount.hostAliases`                             | `[]`                                                            | extra `/etc/hosts` entries                                                                                                                                                       |
-| `mount.hostPID`                                 | `false`                                                         | host PID namespace; not needed (kept for diagnosis)                                                                                                                              |
+| `mount.hostPID`                                 | `false`                                                         | passes `hostPID` to the mount pods; not recommended (it exposes every process of the node, the Pod Security Standards forbid it from `baseline` on) and not validated as a fix (see [architecture.md](architecture.md#limitations)) |
 
-The chart writes these settings into the `<release>-mount-config` ConfigMap (`mount.json`), which the node plugin reads
+The chart writes these settings into the `<fullname>-mount-config` ConfigMap (`mount.json`), which the node plugin reads
 at start; a change rolls the node plugin, cuts no mount, and applies to the mount pods created from then on.
 
 **Ceilings of the `mount-*` annotations.** A mount pod runs in the release namespace, outside its claim's
@@ -530,7 +548,7 @@ lower `mount.priorityClassName`, or a ResourceQuota on the release namespace.
 | `cache.highConfidentiality`                                         | `false`  | `--cache-redis-high-confidentiality`: Redis holds only ciphertexts (about 19 MB per 10,000 files instead of 2.3 MB, plus a decryption per name on each pod). Set it with several tenants on one Redis |
 | `cache.redis.subchart.enabled`                                      | `false`  | deploy the CloudPirates Redis chart (standalone, no persistence, `maxmemory` with `allkeys-lru`, values under `redis`); only with `cache.store: redis`                                                |
 | `cache.redis.subchart.password`                                     | `""`     | Redis password (letters, digits, `-._~`); empty generates one at install and keeps it across upgrades                                                                                                 |
-| `cache.redis.subchart.existingSecret`                               | `""`     | a Secret you manage instead, with the keys `redis-password` (the password) and `RETYC_CACHE_REDIS_URL` (`redis://:<password>@<release>-redis:6379`); the chart then creates no Redis Secret           |
+| `cache.redis.subchart.existingSecret`                               | `""`     | a Secret you manage instead, with the keys `redis-password` (the password) and `RETYC_CACHE_REDIS_URL` (`redis://default:<password>@<release>-redis:6379`); the chart then creates no Redis Secret           |
 | `cache.redis.external.url` / `existingSecret` / `existingSecretKey` |          | your own Redis (7.4 or later, standalone, `rediss://` for TLS), as a URL the chart stores in a Secret, or an existing Secret                                                                          |
 
 The Redis URL never goes into the ConfigMap: the node plugin reads it from a Secret (`RETYC_CACHE_REDIS_URL`) and copies
@@ -549,8 +567,8 @@ A complete Redis setup (subchart, high confidentiality, sizing, or your own Redi
 
 | Value                           | Default | Description                                                                         |
 |---------------------------------|---------|-------------------------------------------------------------------------------------|
-| `admissionPolicy.enabled`       | `true`  | `ValidatingAdmissionPolicy` and binding on the claims of the chart's StorageClasses |
-| `admissionPolicy.claims`        | `true`  | `false` drops the claims' policy alone: the identities' Secrets stay guarded        |
+| `admissionPolicy.enabled`       | `true`  | the three `ValidatingAdmissionPolicy` and their bindings: `<fullname>-pvc-annotations` (the claims of the chart's StorageClasses, see `claims`), `<fullname>-identity-secrets` and `<fullname>-node-plugin` |
+| `admissionPolicy.claims`        | `true`  | `false` drops the claims' policy (`pvc-annotations`) alone: the other two stay        |
 | `admissionPolicy.failurePolicy` | `Fail`  | `Fail` or `Ignore`: what the API server does when the policy cannot be evaluated    |
 
 The policy refuses, with the reason, a claim without `csi.retycfs.com/uid`, an update that removes it, and any
@@ -567,7 +585,7 @@ invalid claim at `CreateVolume` (`InvalidArgument`) or at stage.
 
 | Value                                                  | Default     | Description                                                                                                                          |
 |--------------------------------------------------------|-------------|--------------------------------------------------------------------------------------------------------------------------------------|
-| `controller.replicas`                                  | `1`         | above 1, `--leader-election` is added to csi-provisioner and csi-resizer (with a Role on leases): one replica works, the others wait |
+| `controller.replicas`                                  | `1`         | at 1, the Deployment is replaced rather than rolled (`Recreate`); above 1, `--leader-election` is added to csi-provisioner and csi-resizer (with a Role on leases): one replica works, the others wait |
 | `controller.affinity` / `topologySpreadConstraints`    | `{}` / `[]` | spread the replicas (an anti-affinity example is in `values.yaml`)                                                                   |
 | `controller.extraEnv` / `extraVolumes` / `hostAliases` |             | egress proxy, private CA bundle, extra hosts                                                                                         |
 | `controller.podSecurityContext` / `securityContext`    | non-root    | user 65532 with `fsGroup`, no capability, read-only root filesystem; `null` goes back to root                                          |
@@ -597,9 +615,9 @@ account's keys, and `kube-system` usually has many other readers (NOTES warns).
 | `--mount-config`            | `/etc/retycfs-csi/mount.json`               | JSON configuration of the mount pods (node mode)                                                   |
 | `--namespace`               | `$POD_NAMESPACE`                            | namespace of the mount pods and of the identities' Secrets, the driver's (node and enroller modes) |
 | `--identity-dir`            | `/var/run/retycfs-csi/identity`             | where the cluster-wide identity's Secret is mounted (optional volume), read at each use            |
-| `--default-organization-id` |                                             | organization of the `RetycIdentity` without `spec.organizationID` (enroller mode)                  |
-| `--cluster-name`            | `kubernetes`                                | prefix of the machines' display name (enroller mode)                                               |
-| `--max-enrollments`         | `6`                                         | enrollments run at once, the others wait (enroller mode)                                           |
+| `--default-organization-id` |                                             | organization UUID of the `RetycIdentity` without `spec.organizationID`; another value fails the start (enroller mode) |
+| `--cluster-name`            | `kubernetes`                                | prefix of the machines' default display name, shortened to fit 63 characters with the namespace (enroller mode) |
+| `--max-enrollments`         | `6`                                         | enrollments polled at once, the others wait; at least 1, or the start fails (enroller mode)         |
 
 `klog` flags (`-v`, `--logtostderr`, ...) are accepted as well. The three modes need an in-cluster Kubernetes client:
 the
@@ -627,7 +645,7 @@ Written by the chart from the `mount.*` and `cache.*` values. Unknown keys fail 
 | Variable                     | Component | Value                                                      |
 |------------------------------|-----------|------------------------------------------------------------|
 | `NODE_ID`, `POD_NAMESPACE`   | node      | downward API                                               |
-| `POD_NAMESPACE`, `HOME=/tmp` | enroller  | downward API; the CLI's home, in memory                    |
+| `POD_NAMESPACE`, `HOME=/tmp` | enroller  | downward API; a home in memory (the filesystem is read-only) |
 | `RETYC_CACHE_REDIS_URL`      | node      | from the Redis Secret, copied into the mount pods' Secrets |
 
 The controller and the enroller read `RETYC_API_BASE_URL`, `RETYC_API_RETRY_MAX_WAIT` and `RETYC_API_RETRY_MAX_ATTEMPTS` from
@@ -652,7 +670,7 @@ shows on its claim and its pods.
 | readiness | `/readyz`  | 10 s, 2 failures | the process serves (the identities show on their `RetycIdentity`) |
 
 The node plugin runs no retyc code: 32 MiB requested, 128 MiB limit. The controller: 64 MiB requested, 512 MiB
-limit. The enroller: 32 MiB requested, 256 MiB limit (one pending enrollment each). The
+limit. The enroller: 32 MiB requested, 256 MiB limit. The
 mount pods' resources are under `mount.resources`.
 
 ## Metrics
@@ -664,17 +682,17 @@ serves the CLI's on port `9567` (container port `metrics`). With the Prometheus 
 (selected by `app.kubernetes.io/name=retycfs-mount`); add the labels your Prometheus selects on in
 `metrics.podMonitor.labels`.
 
-| Metric                                                                                                                                                                                                               | Where       | Meaning                                                                                                |
-|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------|--------------------------------------------------------------------------------------------------------|
-| `go_*`, `process_*`                                                                                                                                                                                                  | driver      | runtime of the driver process                                                                          |
-| `retycfs_csi_build_info{version, mode}`                                                                                                                                                                              | driver      | constant 1                                                                                             |
-| `retycfs_csi_mount_pods{state}`                                                                                                                                                                                      | node plugin | mount pods of the node by state: `pending`, `running` (not ready), `ready`, `terminating`, `exited`    |
-| `retycfs_csi_mount_pod_outdated{reason="cli_version"}`                                                                                                                                                               | node plugin | mount pods running another retyc-cli version than the configured one; they take it at their next mount |
-| `retycfs_ops_total{op, result}`, `retycfs_op_duration_seconds{op}`, `retycfs_bytes_total{direction}`, `retycfs_open_handles{kind}`                                                                                   | mount pod   | filesystem operations                                                                                  |
-| `retycfs_cache_lookups_total`, `retycfs_dataroom_list_refreshes_total`, `retycfs_spool_bytes`, `retycfs_uploads_total{result}`, `retycfs_locks_held`, and with Redis `retycfs_store_op_duration_seconds{op, result}` | mount pod   | cache, spool and uploads                                                                               |
-| `retycfs_background_deletes_total{result}`                                                                                                                                                                           | mount pod   | with `csi.retycfs.com/background-delete`                                                               |
-| `retycfs_warmup_folders_total{result}`, `retycfs_warmup_duration_seconds`                                                                                                                                            | mount pod   | with `csi.retycfs.com/warmup`                                                                          |
-| `retycfs_api_*`, `retycfs_token_*`, `retycfs_build_info`, `go_*`, `process_*`                                                                                                                                        | mount pod   | Retyc API calls and latency, token expiry, runtime                                                     |
+| Metric                                                                                                                                                                                                                               | Where       | Meaning                                                                                                |
+|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------|--------------------------------------------------------------------------------------------------------|
+| `go_*`, `process_*`                                                                                                                                                                                                                  | driver      | runtime of the driver process                                                                          |
+| `retycfs_csi_build_info{version, mode}`                                                                                                                                                                                              | driver      | constant 1                                                                                             |
+| `retycfs_csi_mount_pods{state}`                                                                                                                                                                                                      | node plugin | mount pods of the node by state: `pending`, `running` (not ready), `ready`, `terminating`, `exited`    |
+| `retycfs_csi_mount_pod_outdated{reason="cli_version"}`                                                                                                                                                                               | node plugin | mount pods running another retyc-cli version than the configured one; they take it at their next mount |
+| `retycfs_ops_total{op, result}`, `retycfs_op_duration_seconds{op}`, `retycfs_bytes_total{direction}`, `retycfs_open_handles{kind}`                                                                                                   | mount pod   | filesystem operations                                                                                  |
+| `retycfs_cache_lookups_total{result}`, `retycfs_dataroom_list_refreshes_total{result}`, `retycfs_spool_bytes`, `retycfs_uploads_total{result}`, `retycfs_locks_held`, and with Redis `retycfs_store_op_duration_seconds{op, result}` | mount pod   | cache, spool and uploads                                                                               |
+| `retycfs_background_deletes_total{result}`                                                                                                                                                                                           | mount pod   | with `csi.retycfs.com/background-delete`                                                               |
+| `retycfs_warmup_folders_total{result}`, `retycfs_warmup_duration_seconds`                                                                                                                                                            | mount pod   | with `csi.retycfs.com/warmup`                                                                          |
+| `retycfs_api_*`, `retycfs_token_*`, `retycfs_build_info{version, goos, goarch}`, `go_*`, `process_*`                                                                                                                                 | mount pod   | Retyc API calls and latency, token expiry, runtime                                                     |
 
 The node plugin's metrics are updated by every reconciliation round (every 30 s). The mount pods' series carry the
 pod's labels through the PodMonitor (`csi.retycfs.com/volume`, `/node`, `/pvc`, `/namespace` are on the pod; add a
@@ -718,6 +736,10 @@ The image is based on `debian:trixie-slim`, for the `mount` binary the bind moun
 ```sh
 helm template retycfs-csi retyc/retycfs-csi -n retycfs-system --set identity.organizationID=<uuid>
 ```
+
+The chart requires Kubernetes 1.34 or later (`kubeVersion`): `helm template` renders without a cluster and assumes the
+Kubernetes version of the Helm client, which may be older and fails the check. Pass `--kube-version <version>` (for
+example `--kube-version 1.34.0`) in that case.
 
 With the Redis subchart, set `cache.redis.subchart.password` (see [Cache](#cache)). The chart is also available as an
 OCI artifact: `helm install retycfs-csi oci://ghcr.io/retyc/charts/retycfs-csi`.

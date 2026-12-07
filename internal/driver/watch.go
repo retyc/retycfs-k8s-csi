@@ -292,11 +292,39 @@ func (s *NodeServer) repairWorker(ctx context.Context, queue workqueue.TypedRate
 
 // repair runs the recovery of one volume and returns when to run it again (zero: at the next event).
 func (s *NodeServer) repair(ctx context.Context, volumeID string) (time.Time, error) {
-	defer s.locks.Lock(volumeID)()
-	_, retryAt, err := s.recoverVolume(ctx, volumeID, false)
+	_, retryAt, err := s.repairLocked(ctx, volumeID, false)
 	if err != nil {
 		klog.Errorf("recovery: volume %s: %v", volumeID, err)
 	}
 
 	return retryAt, err
+}
+
+// repairTimeout bounds the repair of one volume, the wait for its lock included: an API call or a
+// readiness probe that hangs must not hold the volume, a repair worker or a round of Recover for
+// good. A replacement cut short is taken up again at the next try (see mountpod.Manager.Ensure). The
+// stats of the mounts, which take no context, have their own bound (see mountState): a mount that
+// hangs fails the repair instead of holding it.
+const repairTimeout = 2 * time.Minute
+
+// repairLocked runs recoverVolume under the volume's lock, within repairTimeout (see recoverVolume),
+// then, with settle, settles the volume's mount pod (see mountpod.Manager.Settle).
+func (s *NodeServer) repairLocked(ctx context.Context, volumeID string, settle bool) (string, time.Time, error) {
+	timeout := s.repairTimeout
+	if timeout == 0 {
+		timeout = repairTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	unlock, err := s.locks.Lock(ctx, volumeID)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("waiting for another operation on the volume: %w", err)
+	}
+	defer unlock()
+	state, retryAt, err := s.recoverVolume(ctx, volumeID, false)
+	if settle && err == nil {
+		err = s.Pods.Settle(ctx, s.NodeID, volumeID)
+	}
+
+	return state, retryAt, err
 }

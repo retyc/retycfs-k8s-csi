@@ -1,8 +1,8 @@
 // Package enroller enrolls the driver's Retyc machine accounts from RetycIdentity objects: one in
 // the driver's namespace for the cluster-wide identity, one per tenant namespace for the tenants'.
-// It runs `retyc machine enroll`, keeps the keys and records in a Secret of the driver's namespace
-// from the pending event on, and watches the approved machines with `retyc auth status`. It never
-// changes a machine on the Retyc side.
+// It enrolls them through the Retyc library (what `retyc machine enroll` does), keeps the keys and
+// records in a Secret of the driver's namespace from the pending event on, and checks the approved
+// machines as `retyc auth status` does. It never changes a machine on the Retyc side.
 package enroller
 
 import (
@@ -94,7 +94,7 @@ type Status struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 	// ObservedRetry is the last value of the retry annotation acted on.
 	ObservedRetry string `json:"observedRetry,omitempty"`
-	// CheckedAt is when Retyc last answered `retyc auth status` for the machine, accepted or
+	// CheckedAt is when Retyc last answered the auth status check of the machine, accepted or
 	// refused (the Active condition). The node plugins revive the volumes that gave up on a 77
 	// before a check that found the machine accepted.
 	CheckedAt  *metav1.Time       `json:"checkedAt,omitempty"`
