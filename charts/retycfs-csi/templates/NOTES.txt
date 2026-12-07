@@ -76,3 +76,6 @@ WARNING: several identities share this Redis (tenant StorageClasses) without cac
 every tenant's decrypted file and folder names. Set cache.highConfidentiality=true unless all tenants trust each other.
 {{- end }}
 {{- end }}
+
+RetycFS: https://retycfs.com
+Driver documentation: https://github.com/retyc/retycfs-k8s-csi
