@@ -10,6 +10,24 @@ None of them applies to a running mount: a claim's annotations, the chart's `mou
 when a node mounts the volume (see [architecture.md](architecture.md#settings-read-at-stage)). Restart the consumers of
 the volume on the node, or wait for the next mount, to see a change.
 
+## The annotations at a glance
+
+Tune a claim with its annotations: they apply to that volume only. Their values and formats are in
+[configuration.md](configuration.md#pvc-annotations); this page says when each one pays, and what it costs.
+
+| Annotation `csi.retycfs.com/…`  | Faster                                           | The cost                                                               |
+|---------------------------------|--------------------------------------------------|------------------------------------------------------------------------|
+| `unsafe-write`                  | `close` of a written file, small files above all | a store that fails afterwards is reported to nobody: the file is lost  |
+| `background-delete`             | `unlink`, `rm -rf`                               | a delete that fails, or is not sent before the unmount, is only logged |
+| `cache-ttl`                     | `ls`, `stat`, path lookups                       | changes made elsewhere (another node, another Retyc client) seen later |
+| `warmup`                        | the first walk of the tree                       | a full listing of the tree at each mount, more memory                  |
+| `api-concurrency-upload`        | many files written at once                       | more load on the API, rate limiting                                    |
+| `api-concurrency-list`          | listing of large folders                         | more load on the API                                                   |
+| `api-concurrency-download`      | reading large files                              | memory, per file being read                                            |
+| `mount-cpu-*`, `mount-memory-*` | encryption, large transfers                      | resources of the node                                                  |
+
+`unsafe-write` and `background-delete` trade a guarantee for speed: keep them for data that can be produced again.
+
 ## Where the settings go
 
 | Scope                     | How                                                                                     |
@@ -22,7 +40,8 @@ The driver turns most annotations into `retyc fs mount` flags, and passes a flag
 something other than the CLI's default. A flag wins over a variable, so a variable set in `mount.extraEnv` is the
 default of every claim that does not set the annotation; but an annotation set to `false` passes no flag at all, and
 cannot turn off a variable set to `true`. The `csi.retycfs.com/api-concurrency-*` annotations, which have no flag,
-set the `RETYC_API_CONCURRENCY_*` variable of the mount pod instead, replacing the one of `mount.extraEnv`.
+set the `RETYC_API_CONCURRENCY_*` variable of the mount pod instead, replacing the one of `mount.extraEnv`. Prefer the
+annotations: keep `mount.extraEnv` for what has none (`RETYC_MOUNT_READDIR_PLUS`, the retries, the traces).
 
 ## Writes
 
@@ -47,8 +66,11 @@ bandwidth. It loads the API more, and the API limits requests per IP address (se
 By default the API answers an upload once the data is stored. With unsafe write it answers as soon as it has received
 the chunk and stores it in the background: `close` returns much sooner, which shows most on small files.
 
-- One claim: `csi.retycfs.com/unsafe-write: "true"`.
-- Every claim: `RETYC_API_UNSAFE_WRITE=true` in `mount.extraEnv`.
+```yaml
+metadata:
+  annotations:
+    csi.retycfs.com/unsafe-write: "true"
+```
 
 **The cost is durability.** A background store that fails is reported to nobody: the application saw its `close`
 succeed, and the file can no longer be read ("chunk missing on the server"). Keep it off for data that exists nowhere
@@ -63,17 +85,37 @@ has no size limit of its own, and a full disk fails the write with `ENOSPC`.
 
 ### Deletes
 
-`csi.retycfs.com/background-delete: "true"` makes `unlink` return at once; the file is deleted at the API afterwards, a
-few at a time (`api-concurrency-upload` again). An `rm -rf` of many files becomes much faster, but a delete the
-API refuses, or that is not sent before the mount stops, is only logged: the file comes back.
+By default `unlink` waits for the API to delete the file: an `rm -rf` of thousands of files is one round trip per file.
+With `csi.retycfs.com/background-delete: "true"`, `unlink` returns at once and the file is deleted at the API
+afterwards, a few at a time (`api-concurrency-upload` again).
+
+```yaml
+metadata:
+  annotations:
+    csi.retycfs.com/background-delete: "true"
+```
+
+**The cost is the guarantee of the delete.** A successful `rm` no longer proves the file is gone: a delete the API
+refuses, or that is not sent before the mount stops, is only logged, and the file comes back. A cleanup job that must
+free space, or remove data for good, should keep it off.
 
 ## Reads and listings
 
 ### Listing cache
 
 `csi.retycfs.com/cache-ttl` (default `1m`) is how long a folder listing, a name looked up and the storage space's stats
-are trusted before asking the API again. Longer means fewer requests, and changes made by another node or another Retyc
-client seen later.
+are trusted before asking the API again. Every `ls`, `stat` or path lookup past that delay is a round trip to the API:
+a tool that walks the tree again and again (a backup, a build, a web server checking its files) gains the most.
+
+```yaml
+metadata:
+  annotations:
+    csi.retycfs.com/cache-ttl: "10m"
+```
+
+**The cost is freshness.** What the mount pod writes itself is seen at once; what another node, or another Retyc client,
+changes in the storage space is seen up to one TTL later. Keep the default, or shorter, for a volume written from
+several places at once; go longer for data written from one place, or rarely.
 
 `cache.store: redis` (see [configuration.md](configuration.md#cache)) shares the listings between every mount pod of the
 cluster: what one node listed, the others do not ask again. It matters with several nodes, or several claims on one
@@ -81,14 +123,23 @@ storage space.
 
 ### Warmup
 
-`csi.retycfs.com/warmup: "true"` lists the whole tree in the background once mounted, so that the first walk (`find`,
-`ls -R`, a backup tool) is answered from the cache; `csi.retycfs.com/warmup-depth` bounds the levels listed. It only
-pays with a long cache TTL or a shared Redis cache: listings older than the TTL are asked again anyway.
+`csi.retycfs.com/warmup: "true"` lists the storage space's folders in the background once mounted, like a `find` run
+right after the stage, so that the first walk (an application scanning its volume at startup, `ls -R`, a backup tool)
+is answered from the cache. Only names and attributes are listed, never file contents. The mount does not wait for it:
+the stage ends as soon as the mount is ready, and the walk stops when the unstage begins.
+
+- The listings stay fresh for the cache TTL only: with the memory cache and the default TTL, the gain is gone a minute
+  later. Pair it with a longer `cache-ttl` or with `cache.store: redis`: with Redis, a node mounting a volume another
+  node has already warmed fetches almost nothing.
+- Each mount pod walks the tree: a volume used on N nodes is walked N times (mostly from Redis with it), and again
+  whenever a mount pod is recreated. The walk shares the API listing slots with the refreshes of expired listings.
+- On a large tree with the memory cache, the mount pod holds every listing: raise `mount-memory-limit` if needed, or
+  bound the levels listed with `csi.retycfs.com/warmup-depth`.
 
 ### API concurrency
 
-All three take `1` to `32` (the chart's admission policy refuses anything else), per claim with an annotation, or for
-every claim with the matching variable in `mount.extraEnv`; the annotation wins:
+Set per claim with an annotation, or for every claim with the matching variable in `mount.extraEnv`; the annotation
+wins:
 
 | Annotation `csi.retycfs.com/…` | Variable                         | Default | What it bounds                                                                                                          |
 |--------------------------------|----------------------------------|---------|-------------------------------------------------------------------------------------------------------------------------|
