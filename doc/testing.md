@@ -126,6 +126,9 @@ this repo into the server, at `/src` (`make vm-sync`, without `vm/.env.local`). 
 VMs; after a change of `CLUSTER_MODE`, `tofu apply` adds or removes the agent. `make vm-stop` shuts the VMs down,
 keeping them; `tofu apply`, in `vm/`, starts them again.
 
+`make vm-helm VALUES=path/to/values.yaml` adds a values file of your own, anywhere on the host, applied after those of
+`examples/helm-values/` (it wins over them).
+
 ### 3. If something is wrong
 
 - Claims of `retycfs-rwx*` `Pending` with `awaiting approval`: the cluster's `RetycIdentity` is not approved yet (see
