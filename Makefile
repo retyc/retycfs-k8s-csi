@@ -147,19 +147,13 @@ vm-load:
 ## Typical loop: make image-dev vm-load vm-helm vm-restart
 vm-helm:
 	$(VM_CHECK)
-ifneq ($(CLUSTER_CHART),prod)
 	@ls $(CHART)/charts/redis-*.tgz >/dev/null 2>&1 || helm dependency build $(CHART)
-endif
 	$(MAKE) --no-print-directory vm-sync
 ifneq ($(VALUES),)
 	incus exec $(VM_SERVER) -- sh -c 'cat > $(VM_USER_VALUES)' < $(VALUES)
 endif
 	$(VM_SH) "kubectl get namespace $(VM_NAMESPACE) >/dev/null 2>&1 || kubectl create namespace $(VM_NAMESPACE); kubectl label namespace $(VM_NAMESPACE) pod-security.kubernetes.io/enforce=privileged --overwrite"
-ifeq ($(CLUSTER_CHART),prod)
-	$(VM_SH) "helm repo add retycfs $(VM_CHART_REPO) --force-update >/dev/null && helm upgrade --install retycfs-csi retycfs/retycfs-csi -n $(VM_NAMESPACE) $(VM_HELM_VALUES) --set identity.organizationID=$(RETYC_ORGANIZATION_ID) --wait --timeout 5m"
-else
 	$(VM_SH) "helm upgrade --install retycfs-csi $(VM_SRC)/$(CHART) -n $(VM_NAMESPACE) $(VM_HELM_VALUES) --set identity.organizationID=$(RETYC_ORGANIZATION_ID) --wait --timeout 5m"
-endif
 
 ## Restart controller, node plugin and enroller so they pick up a freshly loaded :dev image
 ## (IfNotPresent + unchanged tag = no rollout on its own), and wait for them. Typical loop: make image-dev vm-load vm-restart
