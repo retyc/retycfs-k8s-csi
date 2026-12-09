@@ -5,3 +5,4 @@
 /vm/.env.local
 /vm/.terraform/
 /vm/terraform.tfstate*
+/values.*yaml

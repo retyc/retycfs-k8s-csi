@@ -107,6 +107,11 @@ VM_SH = incus exec $(VM_SERVER) --env KUBECONFIG=/etc/rancher/k3s/k3s.yaml -- ba
 VM_SRC := /src
 VM_CHART_REPO ?= https://retyc.github.io/retycfs-k8s-csi
 VM_VALUES ?= examples/helm-values/$(CLUSTER_CHART)-vm-values.yaml $(if $(filter multi,$(CLUSTER_MODE)),examples/helm-values/redis-values.yaml)
+# An optional values file of your own (`make vm-helm VALUES=~/my-values.yaml`), anywhere on the host:
+# pushed into the server and applied last, over VM_VALUES.
+VALUES ?=
+VM_USER_VALUES := /root/retycfs-user-values.yaml
+VM_HELM_VALUES = $(VM_VALUES:%=-f $(VM_SRC)/%) $(if $(VALUES),-f $(VM_USER_VALUES))
 VM_CHECK = @case "$(CLUSTER_CHART)/$(CLUSTER_MODE)" in dev/multi|dev/single|prod/multi|prod/single) ;; \
 	*) echo "CLUSTER_CHART must be dev or prod and CLUSTER_MODE multi or single (vm/.env, vm/.env.local), not '$(CLUSTER_CHART)' and '$(CLUSTER_MODE)'"; exit 1 ;; esac
 
@@ -136,8 +141,9 @@ vm-load:
 
 ## Install or upgrade the chart as CLUSTER_CHART and CLUSTER_MODE say, with VM_VALUES:
 ## examples/helm-values/<dev|prod>-vm-values.yaml, plus examples/helm-values/redis-values.yaml in
-## multi mode. dev installs this repo's chart (its Redis subchart fetched first if missing), prod
-## the latest published one. Without --reuse-values: what a scenario --set is dropped.
+## multi mode, then VALUES if given (a file of your own, applied last). dev installs this repo's chart
+## (its Redis subchart fetched first if missing), prod the latest published one. Without
+## --reuse-values: what a scenario --set is dropped.
 ## Typical loop: make image-dev vm-load vm-helm vm-restart
 vm-helm:
 	$(VM_CHECK)
@@ -145,11 +151,14 @@ ifneq ($(CLUSTER_CHART),prod)
 	@ls $(CHART)/charts/redis-*.tgz >/dev/null 2>&1 || helm dependency build $(CHART)
 endif
 	$(MAKE) --no-print-directory vm-sync
+ifneq ($(VALUES),)
+	incus exec $(VM_SERVER) -- sh -c 'cat > $(VM_USER_VALUES)' < $(VALUES)
+endif
 	$(VM_SH) "kubectl get namespace $(VM_NAMESPACE) >/dev/null 2>&1 || kubectl create namespace $(VM_NAMESPACE); kubectl label namespace $(VM_NAMESPACE) pod-security.kubernetes.io/enforce=privileged --overwrite"
 ifeq ($(CLUSTER_CHART),prod)
-	$(VM_SH) "helm repo add retycfs $(VM_CHART_REPO) --force-update >/dev/null && helm upgrade --install retycfs-csi retycfs/retycfs-csi -n $(VM_NAMESPACE) $(VM_VALUES:%=-f $(VM_SRC)/%) --set identity.organizationID=$(RETYC_ORGANIZATION_ID) --wait --timeout 5m"
+	$(VM_SH) "helm repo add retycfs $(VM_CHART_REPO) --force-update >/dev/null && helm upgrade --install retycfs-csi retycfs/retycfs-csi -n $(VM_NAMESPACE) $(VM_HELM_VALUES) --set identity.organizationID=$(RETYC_ORGANIZATION_ID) --wait --timeout 5m"
 else
-	$(VM_SH) "helm upgrade --install retycfs-csi $(VM_SRC)/$(CHART) -n $(VM_NAMESPACE) $(VM_VALUES:%=-f $(VM_SRC)/%) --set identity.organizationID=$(RETYC_ORGANIZATION_ID) --wait --timeout 5m"
+	$(VM_SH) "helm upgrade --install retycfs-csi $(VM_SRC)/$(CHART) -n $(VM_NAMESPACE) $(VM_HELM_VALUES) --set identity.organizationID=$(RETYC_ORGANIZATION_ID) --wait --timeout 5m"
 endif
 
 ## Restart controller, node plugin and enroller so they pick up a freshly loaded :dev image
