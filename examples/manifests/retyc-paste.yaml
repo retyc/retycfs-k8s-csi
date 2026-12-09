@@ -1,0 +1,167 @@
+# Retyc Paste (https://github.com/retyc/retyc-paste) on every node, all sharing one
+# RWX claim. Its Filesystem storage keeps one small file per paste plus a server salt and the traffic
+# limiter state under /srv/data, no database. The Service spreads requests over every node with no
+# session affinity: a paste created through one node is read through another.
+#
+# Each node mounts the claim with its own mount pod. Install the chart with the shared Redis cache
+# (examples/helm-values/redis-values.yaml), so that every mount pod sees the others' pastes at once; with the
+# default memory cache, each mount pod keeps its own listings, and another node's paste may not be
+# found for up to the cache TTL (5 min here, csi.retycfs.com/cache-ttl).
+#
+# Apply and browse the ingress controller's address (k3s ships Traefik): the rule has no host, so
+# it catches every request.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: retyc-paste
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: retyc-paste-data
+  namespace: retyc-paste
+  labels:
+    app: retyc-paste
+  annotations:
+    # Owner of every file of the volume: the UID and GID Retyc Paste runs as (securityContext below).
+    csi.retycfs.com/uid: "65532"
+    csi.retycfs.com/gid: "65532"
+    # Performance tuning
+    csi.retycfs.com/background-delete: "true"
+    csi.retycfs.com/unsafe-write: "true"
+    # Lists the whole tree once mounted, so the first requests find the pastes in the cache
+    csi.retycfs.com/warmup: "true"
+    # Keeps the warmed listings for 5 minutes instead of 1
+    csi.retycfs.com/cache-ttl: "15m"
+    # Memory limit of the mount pod, and members to add to the storage space at creation
+    csi.retycfs.com/mount-memory-limit: "128Mi"
+    #csi.retycfs.com/initial-members: "alice@example.com:admin"
+
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: retycfs-rwx
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: retyc-paste
+  namespace: retyc-paste
+  labels:
+    app: retyc-paste
+spec:
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+  selector:
+    app: retyc-paste
+---
+# One pod per node: as many mount pods of the claim as nodes.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: retyc-paste
+  namespace: retyc-paste
+  labels:
+    app: retyc-paste
+spec:
+  selector:
+    matchLabels:
+      app: retyc-paste
+  template:
+    metadata:
+      labels:
+        app: retyc-paste
+    spec:
+      automountServiceAccountToken: false
+      # distroless "nonroot" user (65532)
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: retyc-paste
+          image: ghcr.io/retyc/retyc-paste:0.0.8
+          imagePullPolicy: IfNotPresent
+          args:
+            - serve
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          env:
+            - name: RETYC_PASTE_STORAGE
+              value: local
+            - name: RETYC_PASTE_DATA_DIR
+              value: /data
+          resources:
+            requests:
+              cpu: 10m
+              memory: 24Mi
+            limits:
+              memory: 32Mi
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 1
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              # Lets the pod see its volume again, without a restart, when its mount pod dies and is
+              # recreated (doc/architecture.md).
+              mountPropagation: HostToContainer
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: retyc-paste-data
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: retyc-paste
+  namespace: retyc-paste
+  labels:
+    app: retyc-paste
+  annotations:
+    # HTTPS with Traefik's self-signed default certificate: Retyc Paste needs WebCrypto, which browsers only
+    # allow in a secure context (HTTPS or localhost).
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
+spec:
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: retyc-paste
+                port:
+                  name: http
