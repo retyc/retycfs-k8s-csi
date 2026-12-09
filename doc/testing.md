@@ -189,7 +189,8 @@ In the server (`make shell-server`, `cd /src`):
   without restarting the pods.
 - Restarting the node plugin pods cuts no mount.
 - Deleting the pods removes their mount pods.
-- Two nodes: `kubectl apply -f examples/manifests/privatebin.yaml` runs PrivateBin on each node; a paste created through
-  one is readable at once through the other (Redis). With the memory cache, it can take up to a minute.
+- Two nodes: `kubectl apply -f examples/manifests/retyc-paste.yaml` runs [Retyc Paste](https://github.com/retyc/retyc-paste)
+  on each node; a paste created through one is readable at once through the other (Redis).
+  With the memory cache, it can take up to a minute.
 
 `kubectl delete -f examples/manifests/rwx-test.yaml` removes the claim and its storage space.
