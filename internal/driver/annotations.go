@@ -33,6 +33,12 @@ const (
 	// spaces; "none" sends every file.
 	AnnotationLocalFile = "csi.retycfs.com/local-file"
 
+	// API requests a mount pod runs at once, 1 to maxConcurrency (the CLI's api.concurrency.*,
+	// RETYC_API_CONCURRENCY_* in the mount pod: no flag).
+	AnnotationConcurrencyList     = "csi.retycfs.com/api-concurrency-list"
+	AnnotationConcurrencyUpload   = "csi.retycfs.com/api-concurrency-upload"
+	AnnotationConcurrencyDownload = "csi.retycfs.com/api-concurrency-download"
+
 	// Resources of the mount pod, over the node plugin's defaults (Kubernetes quantities).
 	AnnotationMountCPURequest    = "csi.retycfs.com/mount-cpu-request"
 	AnnotationMountCPULimit      = "csi.retycfs.com/mount-cpu-limit"
@@ -57,6 +63,9 @@ const (
 // of the storage space, that the controller makes as the claim's identity, which whoever writes the
 // claim would otherwise repeat without end.
 const maxInitialMembers = 10
+
+// maxConcurrency is the CLI's ceiling of every api.concurrency.* key: above it, the mount fails.
+const maxConcurrency = 32
 
 // member is one entry of AnnotationInitialMembers.
 type member struct {
@@ -155,6 +164,19 @@ func parseMountSettings(settings map[string]string) (mountSettings, error) {
 			return ms, fmt.Errorf("annotation %s = %q: want a positive integer (0: every level)", AnnotationWarmupDepth, raw)
 		}
 		ms.Options.WarmupDepth = int(n)
+	}
+	for key, dst := range map[string]*int{
+		AnnotationConcurrencyList:     &ms.Options.ConcurrencyList,
+		AnnotationConcurrencyUpload:   &ms.Options.ConcurrencyUpload,
+		AnnotationConcurrencyDownload: &ms.Options.ConcurrencyDownload,
+	} {
+		if raw, ok := settings[key]; ok {
+			n, err := strconv.ParseUint(raw, 10, 8)
+			if err != nil || n < 1 || n > maxConcurrency {
+				return ms, fmt.Errorf("annotation %s = %q: want an integer between 1 and %d", key, raw, maxConcurrency)
+			}
+			*dst = int(n)
+		}
 	}
 	if raw, ok := settings[AnnotationLocalFile]; ok {
 		ms.Options.LocalFile = strings.Fields(raw)

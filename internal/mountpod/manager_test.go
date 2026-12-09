@@ -2,6 +2,7 @@ package mountpod
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -370,6 +371,37 @@ func TestResources(t *testing.T) {
 	}
 }
 
+// The concurrency options become RETYC_API_CONCURRENCY_* variables, which replace the same ones of
+// ExtraEnv; a zero one leaves ExtraEnv's.
+func TestConcurrencyEnv(t *testing.T) {
+	e := newEnv(t)
+	e.m.cfg.ExtraEnv = []corev1.EnvVar{
+		{Name: EnvConcurrencyUpload, Value: "4"}, {Name: EnvConcurrencyList, Value: "8"}, {Name: "OTHER", Value: "x"},
+	}
+	spec := testSpec()
+	spec.Options.ConcurrencyUpload, spec.Options.ConcurrencyDownload = 16, 2
+	e.ensure(spec)
+	got := map[string][]string{}
+	for _, v := range e.pod(Name("node-a", "dr-1")).Spec.Containers[0].Env {
+		got[v.Name] = append(got[v.Name], v.Value)
+	}
+	for name, want := range map[string]string{
+		EnvConcurrencyUpload: "16", EnvConcurrencyList: "8", EnvConcurrencyDownload: "2", "OTHER": "x",
+	} {
+		if len(got[name]) != 1 || got[name][0] != want {
+			t.Errorf("env %s = %q, want %q once", name, got[name], want)
+		}
+	}
+}
+
+// Unset concurrency options leave the config hash of the pods created before them unchanged.
+func TestConcurrencyHashCompatible(t *testing.T) {
+	data, err := json.Marshal(Options{CacheTTL: time.Minute})
+	if err != nil || strings.Contains(string(data), "Concurrency") {
+		t.Errorf("options = %s, %v: want no Concurrency key", data, err)
+	}
+}
+
 // A request a claim asks for above the limit its pod gets (the default one, or its own) is lowered
 // to that limit and reported: the API server would refuse the pod, and the stage retry forever.
 func TestResourcesRequestAboveLimit(t *testing.T) {
@@ -452,6 +484,7 @@ func TestEnsureIdempotentAndConfigChange(t *testing.T) {
 		"credentials": func(s *Spec) { s.Credentials = testCredentials("other") },
 		"options":     func(s *Spec) { s.Options.BackgroundDelete = true },
 		"warmup":      func(s *Spec) { s.Options.WarmupDepth = 5 },
+		"concurrency": func(s *Spec) { s.Options.ConcurrencyUpload = 16 },
 		"resources":   func(s *Spec) { s.Resources = corev1.ResourceRequirements{} },
 	} {
 		spec := testSpec()

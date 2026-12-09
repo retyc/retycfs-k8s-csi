@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -131,6 +132,38 @@ type Options struct {
 	WarmupDepth int
 	// LocalFile replaces the CLI's patterns of files never sent; nil keeps them, {"none"} drops them.
 	LocalFile []string
+	// The CLI's api.concurrency.* (1 to 32), which have no flag: set as RETYC_API_CONCURRENCY_*
+	// variables, over the same ones of Config.ExtraEnv. 0 sets none. omitempty keeps the config
+	// hash of the pods created before these fields.
+	ConcurrencyList     int `json:",omitempty"`
+	ConcurrencyUpload   int `json:",omitempty"`
+	ConcurrencyDownload int `json:",omitempty"`
+}
+
+// Variables of the CLI set from Options.Concurrency*.
+const (
+	EnvConcurrencyList     = "RETYC_API_CONCURRENCY_LIST"
+	EnvConcurrencyUpload   = "RETYC_API_CONCURRENCY_UPLOAD"
+	EnvConcurrencyDownload = "RETYC_API_CONCURRENCY_DOWNLOAD"
+)
+
+// env returns the variables set by the options, which win over Config.ExtraEnv.
+func (o Options) env() []corev1.EnvVar {
+	var env []corev1.EnvVar
+	for _, c := range []struct {
+		name  string
+		value int
+	}{
+		{EnvConcurrencyList, o.ConcurrencyList},
+		{EnvConcurrencyUpload, o.ConcurrencyUpload},
+		{EnvConcurrencyDownload, o.ConcurrencyDownload},
+	} {
+		if c.value > 0 {
+			env = append(env, corev1.EnvVar{Name: c.name, Value: strconv.Itoa(c.value)})
+		}
+	}
+
+	return env
 }
 
 func (s *Spec) validate() error {
@@ -403,7 +436,15 @@ func (m *Manager) buildPod(spec *Spec, hash, secretName string) *corev1.Pod {
 	if spec.Cache.RedisURL != "" {
 		env = append(env, secretEnv(secretRedisURL))
 	}
-	env = append(env, m.cfg.ExtraEnv...)
+	// A variable of the options replaces the one of the same name in ExtraEnv rather than following
+	// it: the last of two would win, but the API server warns about the duplicate.
+	optionEnv := spec.Options.env()
+	for _, v := range m.cfg.ExtraEnv {
+		if !slices.ContainsFunc(optionEnv, func(o corev1.EnvVar) bool { return o.Name == v.Name }) {
+			env = append(env, v)
+		}
+	}
+	env = append(env, optionEnv...)
 
 	hostPath := func(name, p string, t corev1.HostPathType) corev1.Volume {
 		return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{
