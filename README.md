@@ -140,6 +140,7 @@ databases.
 - [doc/configuration.md](doc/configuration.md): PVC annotations, static PVs, versioning, identities, storage space
   ownership transfer, Redis cache, metrics
 - [doc/troubleshooting.md](doc/troubleshooting.md): mount pod logs, exit codes, events
+- [doc/performance.md](doc/performance.md): performance tuning: upload concurrency, unsafe write, cache, resources
 - [doc/architecture.md](doc/architecture.md): how it works, mount pods, recovery, consistency, security, limitations
 - [doc/testing.md](doc/testing.md): development environment and tests
 
