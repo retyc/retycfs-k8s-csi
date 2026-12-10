@@ -1,0 +1,33 @@
+# EXPERIMENTAL (chart values snapshots.enabled and experimental.snapshots, plus the snapshot CRDs and snapshot-controller of the
+# cluster). A VolumeSnapshot of a claim, then a new claim restored from it. The snapshot holds what
+# the Retyc API has when it is taken: stop the writes first for an exact one (files still open or not
+# flushed are not in it). The restored claim stays Pending until the API has copied every file.
+#
+# retycfs-snapshot serves every claim, tenant or not (the default class: volumeSnapshotClassName may
+# be left out). The restored claim must use the StorageClass of the snapshotted one. While the snapshot exists, the source volume is not
+# deleted (its PV stays Released): delete the VolumeSnapshot first.
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: retycfs-rwx-test-snapshot
+spec:
+  volumeSnapshotClassName: retycfs-snapshot
+  source:
+    persistentVolumeClaimName: retycfs-rwx-test
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: retycfs-rwx-test-restored
+  annotations:
+    csi.retycfs.com/uid: "1000"
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: retycfs-rwx
+  dataSource:
+    apiGroup: snapshot.storage.k8s.io
+    kind: VolumeSnapshot
+    name: retycfs-rwx-test-snapshot
+  resources:
+    requests:
+      storage: 20Gi
