@@ -152,6 +152,40 @@ entries:
       artifacthub.io/category: storage
       artifacthub.io/license: MIT
     apiVersion: v2
+    appVersion: v1.0.0
+    created: "2026-12-10T15:52:35.155501273Z"
+    dependencies:
+    - condition: cache.redis.subchart.enabled
+      name: redis
+      repository: oci://registry-1.docker.io/cloudpirates
+      version: 0.37.2
+    description: Kubernetes CSI driver for Retyc storage spaces - ReadWriteMany volumes
+      with end-to-end post-quantum encryption
+    digest: ab3398a440b8f238db922d3d0d0719e2ee2f37a6dfe139cf5ea434ed499f9dc8
+    home: https://retycfs.com
+    keywords:
+    - csi
+    - storage
+    - retyc
+    - retycfs
+    - storage-space
+    - readwritemany
+    - encryption
+    kubeVersion: '>=1.34.0-0'
+    maintainers:
+    - name: Retyc
+      url: https://retyc.com
+    name: retycfs-csi
+    sources:
+    - https://github.com/retyc/retycfs-k8s-csi
+    type: application
+    urls:
+    - https://github.com/retyc/retycfs-k8s-csi/releases/download/retycfs-csi-v1.0.0/retycfs-csi-v1.0.0.tgz
+    version: v1.0.0
+  - annotations:
+      artifacthub.io/category: storage
+      artifacthub.io/license: MIT
+    apiVersion: v2
     appVersion: v1.0.0-rc1
     created: "2026-12-09T10:04:26.809058042Z"
     dependencies:
@@ -420,4 +454,4 @@ entries:
     urls:
     - https://github.com/retyc/retycfs-k8s-csi/releases/download/retycfs-csi-0.5.0/retycfs-csi-0.5.0.tgz
     version: 0.5.0
-generated: "2026-12-09T10:04:26.809150917Z"
+generated: "2026-12-10T15:52:35.155521377Z"
