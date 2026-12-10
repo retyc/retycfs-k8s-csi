@@ -76,6 +76,9 @@ StatefulSet's pods stay `Pending` and its events repeat the refusal.
 | `identity.organizationID` | `""` | UUID of the Retyc organization of the cluster-wide identity. Set, the enroller creates the `RetycIdentity` `default` of the release namespace (Secret `retycfs-identity`) and the classes without `tenant` are installed. Also the organization of tenant `RetycIdentity` without `spec.organizationID` |
 | `identity.clusterName` | `kubernetes` | Prefix of the machines' default display name in Retyc, `<clusterName>/<namespace>` |
 | `storageClasses` | three classes | `name`, `reclaimPolicy`, `volumeBindingMode`, `isDefault`, `annotations`, `tenant`. All allow expansion; `tenant: true` uses the Secret `retycfs-identity-<claim namespace>` of the release namespace; a class without it is only installed with `identity.organizationID` |
+| `snapshots.enabled` | `false` | **Experimental** (requires `experimental.snapshots`). Adds csi-snapshotter, enables VolumeSnapshots and claims restored from one, and renders the `snapshots.volumeSnapshotClasses`. Needs the snapshot CRDs and snapshot-controller (not shipped: the install fails without them) and a Retyc plan with snapshots; see [doc/configuration.md](https://github.com/retyc/retycfs-k8s-csi/blob/master/doc/configuration.md#snapshots-experimental) |
+| `snapshots.volumeSnapshotClasses` | one class | `name`, `deletionPolicy`, `isDefault`, `annotations`; a class serves every volume, tenant or not (the snapshot is taken by the identity of the volume) |
+| `experimental.snapshots` | `false` | Accepts the snapshots as experimental: required by `snapshots.enabled`, removed once they are stable |
 | `rbac.create` | `true` | Create the ClusterRoles/Roles and bindings, and the roles aggregated to `edit`/`admin` (write) and `view` (read) on `RetycIdentity` |
 | `serviceAccount.controller.*` / `serviceAccount.node.*` / `serviceAccount.enroller.*` | create | `create`, `name`, `annotations`. The identity Secrets policy lets only the enroller's service account write the identities' Secrets |
 | `extraObjects` | `[]` | Extra manifests rendered as templates (see values.yaml for NetworkPolicy examples) |
@@ -85,12 +88,13 @@ StatefulSet's pods stay `Pending` and its events repeat the refusal.
 | `metrics.podMonitor.interval` / `scrapeTimeout` / `relabelings` / `metricRelabelings` | Prometheus defaults | Scrape settings, shared by the two |
 | `logLevel` | `2` | klog verbosity |
 | `probes.liveness` / `probes.readiness` | see values | Probe timings, shared by the controller, the node plugin and the enroller |
-| `controller.replicas` | `1` | Above 1, `--leader-election` is added to csi-provisioner and csi-resizer (with a Role on leases); at 1, the Deployment uses the `Recreate` strategy (never two active provisioners) |
+| `controller.replicas` | `1` | Above 1, `--leader-election` is added to csi-provisioner, csi-resizer and csi-snapshotter (with a Role on leases); at 1, the Deployment uses the `Recreate` strategy (never two active provisioners) |
 | `controller.resources` | requests `cpu: 10m`, `memory: 64Mi`; limits `memory: 512Mi` | Driver container resources |
 | `controller.provisioner.image.*` / `controller.resizer.image.*` | `csi-provisioner:v6.3.0` / `csi-resizer:v2.3.0` | Sidecar images |
 | `controller.extraArgs` | `[]` | Extra arguments for the driver container |
 | `controller.provisioner.extraArgs` / `controller.resizer.extraArgs` | `[]` | Extra sidecar arguments |
 | `controller.provisioner.resources` / `controller.resizer.resources` | requests `cpu: 10m`, `memory: 32Mi`; limits `memory: 128Mi` | Resources of the two sidecars |
+| `controller.snapshotter.*` | `csi-snapshotter:v8.7.1` | Image, `extraArgs` and resources of csi-snapshotter (`snapshots.enabled` only) |
 | `controller.extraEnv` | `[]` | Extra environment for the driver container (e.g. `HTTPS_PROXY`, `NO_PROXY`) |
 | `controller.extraVolumes` / `controller.extraVolumeMounts` | `[]` | Extra volumes for the driver container (e.g. a private CA bundle) |
 | `controller.hostAliases` | `[]` | Extra `/etc/hosts` entries |

@@ -55,6 +55,39 @@ storageClasses:
     annotations: {}
     tenant: true
 
+snapshots:
+  # EXPERIMENTAL: also requires `experimental.snapshots: true` (the chart refuses it otherwise).
+  # Snapshots of volumes (VolumeSnapshot) and claims restored from one (`dataSource` of kind
+  # VolumeSnapshot). A snapshot is the storage space as the Retyc API holds it at that instant:
+  # files a pod still has open, or has not flushed, are not in it; stop the writes first for an
+  # exact snapshot. A restore is a new storage space, whose claim stays Pending until the API has
+  # copied every file. A volume with snapshots is not deleted (its PV stays Released) until its
+  # VolumeSnapshots are: Retyc would delete them with it.
+  # Requires the snapshot CRDs (snapshot.storage.k8s.io/v1) and the snapshot-controller, installed
+  # once per cluster (kubernetes-csi/external-snapshotter): this chart does not ship them, and the
+  # install fails on the VolumeSnapshotClasses without them. Also requires a Retyc plan that
+  # includes snapshots.
+  # -- Add csi-snapshotter to the controller, enable snapshots in the driver and render the
+  # `volumeSnapshotClasses`.
+  enabled: false
+  # -- Each entry becomes a VolumeSnapshotClass of this driver. A class serves every volume, tenant
+  # or not: a snapshot is taken by the identity that owns the volume's storage space (the Secret its
+  # PV names, otherwise the cluster-wide identity).
+  volumeSnapshotClasses:
+    - name: retycfs-snapshot
+      deletionPolicy: Delete
+      # The default class of this driver's volumes (snapshot-controller picks it per driver).
+      isDefault: true
+      annotations: {}
+
+# Experimental features: off by default, their values and behaviour may change from one release
+# to the next, without a deprecation period. Each value accepts a feature as experimental: the
+# feature's own value enables it, and the chart refuses it without the acknowledgment here. A value
+# leaves this section once its feature is stable.
+experimental:
+  # -- Accept the snapshots (`snapshots.enabled`) as experimental.
+  snapshots: false
+
 rbac:
   # -- Create the RBAC of the controller, the node plugin and the enroller, and the aggregated
   # ClusterRoles on RetycIdentities (`<fullname>-identity-edit` to the edit and admin roles,
@@ -272,6 +305,20 @@ controller:
       tag: v2.3.0
       pullPolicy: IfNotPresent
     # -- Extra arguments for csi-resizer (`--leader-election` is added by `controller.replicas` > 1).
+    extraArgs: []
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        memory: 128Mi
+  # csi-snapshotter: VolumeSnapshots (CreateSnapshot, DeleteSnapshot), with `snapshots.enabled` only.
+  snapshotter:
+    image:
+      repository: registry.k8s.io/sig-storage/csi-snapshotter
+      tag: v8.7.1
+      pullPolicy: IfNotPresent
+    # -- Extra arguments for csi-snapshotter (`--leader-election` is added by `controller.replicas` > 1).
     extraArgs: []
     resources:
       requests:

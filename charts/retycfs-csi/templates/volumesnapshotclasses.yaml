@@ -1,0 +1,29 @@
+{{- /*
+EXPERIMENTAL (snapshots.enabled). Needs the snapshot CRDs (snapshot.storage.k8s.io/v1) and the
+snapshot-controller, installed once per cluster, not by this chart: without them, the install fails
+on these classes (no match for kind VolumeSnapshotClass). A class names no identity: the driver
+takes a snapshot as the identity that owns the volume's storage space (the Secret its PV names, a
+tenant's, otherwise the cluster-wide identity).
+*/ -}}
+{{- if eq (include "retycfs-csi.snapshotsEnabled" .) "true" }}
+{{- range .Values.snapshots.volumeSnapshotClasses }}
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: {{ .name }}
+  labels:
+    {{- include "retycfs-csi.labels" $ | nindent 4 }}
+  {{- if or .isDefault .annotations }}
+  annotations:
+    {{- if .isDefault }}
+    snapshot.storage.kubernetes.io/is-default-class: "true"
+    {{- end }}
+    {{- with .annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+driver: {{ include "retycfs-csi.driverName" $ }}
+deletionPolicy: {{ .deletionPolicy | default "Delete" }}
+{{- end }}
+{{- end }}
