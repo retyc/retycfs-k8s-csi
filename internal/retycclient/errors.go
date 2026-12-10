@@ -112,6 +112,16 @@ func classify(op string, err error) error {
 	return e
 }
 
+// asError returns err as an *Error.
+func asError(err error) (*Error, bool) { return errors.AsType[*Error](err) }
+
+// hasCode reports whether err is an *Error the API refused with its stable code.
+func hasCode(err error, code string) bool {
+	e, ok := asError(err)
+
+	return ok && e.Code == code
+}
+
 // hasKind reports whether err is an *Error of one of kinds.
 func hasKind(err error, kinds ...string) bool {
 	e, ok := errors.AsType[*Error](err)
