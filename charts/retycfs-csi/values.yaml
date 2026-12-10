@@ -371,7 +371,9 @@ mount:
     pullPolicy: IfNotPresent
   # -- Pull secrets of the retyc-cli image, in the release namespace.
   imagePullSecrets: []
-  # -- Extra environment variables of the CLI (after the driver's: they can override RETYC_*).
+  # -- Extra environment variables of the CLI (after the driver's: they can override RETYC_*). A
+  # claim's csi.retycfs.com/api-concurrency-* annotation replaces RETYC_API_CONCURRENCY_* for its
+  # mount pods.
   extraEnv: []
   # -- Extra /etc/hosts entries of the mount pods.
   hostAliases: []

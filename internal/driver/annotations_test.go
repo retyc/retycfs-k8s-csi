@@ -104,3 +104,36 @@ func TestParseMountSettingsWarmupDepth(t *testing.T) {
 		}
 	}
 }
+
+// api-concurrency-*: an integer from 1 to 32, as the chart's ValidatingAdmissionPolicy accepts it.
+func TestParseMountSettingsConcurrency(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int // 0: refused
+	}{
+		{"1", 1},
+		{"16", 16},
+		{"032", 32},
+		{"33", 0},
+		{"0", 0},
+		{"-4", 0},
+		{"+4", 0},
+		{"256", 0},
+		{"four", 0},
+		{"", 0},
+	} {
+		for key, got := range map[string]func(ms mountSettings) int{
+			AnnotationConcurrencyList:     func(ms mountSettings) int { return ms.Options.ConcurrencyList },
+			AnnotationConcurrencyUpload:   func(ms mountSettings) int { return ms.Options.ConcurrencyUpload },
+			AnnotationConcurrencyDownload: func(ms mountSettings) int { return ms.Options.ConcurrencyDownload },
+		} {
+			ms, err := parseMountSettings(map[string]string{AnnotationUID: "1000", key: tc.raw})
+			switch {
+			case tc.want == 0 && err == nil:
+				t.Errorf("%s %q accepted as %d", key, tc.raw, got(ms))
+			case tc.want != 0 && (err != nil || got(ms) != tc.want):
+				t.Errorf("%s %q = %d, %v; want %d", key, tc.raw, got(ms), err, tc.want)
+			}
+		}
+	}
+}

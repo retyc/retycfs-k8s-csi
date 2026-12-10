@@ -417,7 +417,7 @@ folder names; with it, only the API's ciphertexts. A Redis that fails at start f
 a failing Redis falls back to a private memory cache.
 
 With `csi.retycfs.com/warmup`, a mount pod fills its cache once mounted by listing the whole tree in the background,
-without delaying the stage (see [configuration.md](configuration.md#warmup)).
+without delaying the stage (see [performance.md](performance.md#warmup)).
 
 ## Admission policy
 

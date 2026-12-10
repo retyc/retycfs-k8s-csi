@@ -109,7 +109,7 @@ StatefulSet's pods stay `Pending` and its events repeat the refusal.
 | `node.{podAnnotations,podLabels,nodeSelector,tolerations,affinity,priorityClassName}` | tolerate all | Scheduling |
 | `mount.image.*` | `ghcr.io/retyc/retyc-cli:v1.7.1` | Mount pods' image; must match the `retyc-cli/core` version in go.mod (checked in CI) |
 | `mount.imagePullSecrets` | `[]` | Pull secrets of the retyc-cli image |
-| `mount.extraEnv` / `mount.hostAliases` | `[]` | Extra environment (after the driver's) and `/etc/hosts` entries of the mount pods |
+| `mount.extraEnv` / `mount.hostAliases` | `[]` | Extra environment (after the driver's; a claim's `api-concurrency-*` annotations replace `RETYC_API_CONCURRENCY_*`) and `/etc/hosts` entries of the mount pods |
 | `mount.hostPID` | `false` | Run the mount pods in the host PID namespace; not a recommended setup (exposes every process of the node, forbidden by the Pod Security Standards from `baseline` on) |
 | `mount.resources` | requests `cpu: 50m`, `memory: 96Mi`; limit `memory: 384Mi` | Default resources, overridden per claim by the `csi.retycfs.com/mount-*` annotations |
 | `mount.maxResources` | `{}` (requests `cpu: 2`, `memory: 4Gi`; limit `memory: 8Gi`) | Ceilings of the `csi.retycfs.com/mount-*` annotations: refused above by the admission policy, lowered to the ceiling by the driver |

@@ -636,7 +636,7 @@ func TestNodeStageConfigAndReadiness(t *testing.T) {
 	e.claim(map[string]string{
 		AnnotationUID: "1000", AnnotationCacheTTL: "1m", AnnotationReadOnly: "true",
 		AnnotationBackgroundDelete: "true", AnnotationLocalFile: "*.tmp  .~lock*",
-		AnnotationWarmup: "true", AnnotationWarmupDepth: "3",
+		AnnotationWarmup: "true", AnnotationWarmupDepth: "3", AnnotationConcurrencyUpload: "16",
 		AnnotationMountMemoryLimit: "1Gi", AnnotationMountCPURequest: "200m",
 	})
 	tenant := machineSecrets("tenant-key")
@@ -656,6 +656,9 @@ func TestNodeStageConfigAndReadiness(t *testing.T) {
 	}
 	if strings.Contains(args, "--unsafe-write") {
 		t.Errorf("args %q have --unsafe-write", args)
+	}
+	if !slices.Contains(pod.Spec.Containers[0].Env, corev1.EnvVar{Name: mountpod.EnvConcurrencyUpload, Value: "16"}) {
+		t.Errorf("env = %v, want %s=16", pod.Spec.Containers[0].Env, mountpod.EnvConcurrencyUpload)
 	}
 	r := pod.Spec.Containers[0].Resources
 	if r.Limits.Memory().String() != "1Gi" || r.Requests.Cpu().String() != "200m" {
