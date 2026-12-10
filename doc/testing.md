@@ -167,6 +167,7 @@ during `TestRedisOutage` left it scaled to 0 (Ctrl-C restores it at once).
 | `TestKillMountPod/sigkill` | SIGKILL of a mount process while a pod writes       | the mount pod is replaced, the writer writes again, its container never restarted; every file it was told written (`cp` checks `close()`) is intact        |
 | `TestKillMountPod/delete`  | deletion of that mount pod (drain, then exit)       | the same                                                                                                                                       |
 | `TestRedisOutage`          | Redis scaled to 0 for a while (multi mode only)     | the mounts read and write on their memory cache, no mount pod replaced, no container restarted; once Redis is back, writes show on the other node |
+| `TestSnapshot`             | nothing (experimental snapshots; skipped without the chart's `retycfs-snapshot` class) | a VolumeSnapshot is ready; a claim restored from it, on the other node, holds the dataset as snapshotted (not the later writes) and is writable; the source PV stays `Released`, its storage space kept, until the snapshot is deleted |
 
 Without Redis, every listing past the CLI's 10 s set-aside waits for its dial timeout (~20 to 30 s): the scenario
 allows it and logs the delay.

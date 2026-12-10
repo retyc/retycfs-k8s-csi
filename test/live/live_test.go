@@ -20,6 +20,9 @@ import (
 	"github.com/retyc/retycfs-k8s-csi/internal/retycclient"
 )
 
+// liveDir is the enrollment directory of the live machine (RETYC_LIVE_DIR).
+func liveDir() string { return os.Getenv("RETYC_LIVE_DIR") }
+
 func liveClient(t *testing.T) (*retycclient.Client, *identity.Credentials, string) {
 	t.Helper()
 	base, org, dir := os.Getenv("RETYC_LIVE_API"), os.Getenv("RETYC_LIVE_ORG"), os.Getenv("RETYC_LIVE_DIR")
