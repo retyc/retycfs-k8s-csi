@@ -731,8 +731,13 @@ func TestUserAgent(t *testing.T) {
 	if ua := UserAgent("x"); !strings.HasPrefix(ua, "retyc-cli/1.7.1 (") {
 		t.Errorf("with CoreVersion v1.7.1: UserAgent = %q", ua)
 	}
+	// A pseudo-version (a commit between releases), in the git describe form the API accepts.
+	CoreVersion = "v1.7.2-0.20261210090121-cae430a3fffa"
+	if ua := UserAgent("x"); !strings.HasPrefix(ua, "retyc-cli/1.7.1-0-gcae430a3fffa (") {
+		t.Errorf("with a pseudo-version: UserAgent = %q", ua)
+	}
 	CoreVersion = "unknown"
-	if ua, want := UserAgent("x"), "retyc-cli/"+strings.TrimPrefix(coreVersion(), "v")+" ("; !strings.HasPrefix(ua, want) {
+	if ua, want := UserAgent("x"), "retyc-cli/"+describeVersion(coreVersion())+" ("; !strings.HasPrefix(ua, want) {
 		t.Errorf("with CoreVersion unknown: UserAgent = %q, want prefix %q", ua, want)
 	}
 	CoreVersion = saved

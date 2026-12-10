@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -56,10 +57,29 @@ func coreVersion() string {
 
 // UserAgent is the User-Agent of the API requests: the Retyc library's own, the API checks the
 // minimum version it accepts on it (426), followed by the driver's. The version is written as
-// retyc-cli's releases write theirs, without the "v" of the module version.
+// retyc-cli's releases write theirs, without the "v" of the module version; a Go pseudo-version
+// as its development builds do (see describeVersion).
 func UserAgent(driverVersion string) string {
 	return fmt.Sprintf("retyc-cli/%s (%s/%s) retycfs-k8s-csi/%s",
-		strings.TrimPrefix(coreVersion(), "v"), runtime.GOOS, runtime.GOARCH, driverVersion)
+		describeVersion(coreVersion()), runtime.GOOS, runtime.GOARCH, driverVersion)
+}
+
+// pseudoVersion matches the Go pseudo-version of a commit after release vX.Y.Z:
+// vX.Y.(Z+1)-0.<UTC timestamp>-<12-hex commit>.
+var pseudoVersion = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)-0\.\d{14}-([0-9a-f]{12})$`)
+
+// describeVersion writes a module version as retyc-cli writes its own: without the "v", and a
+// pseudo-version (a library taken at a commit, between two releases) in the `git describe` form
+// of retyc-cli's development builds, "X.Y.Z-0-g<commit>" after release X.Y.Z. The API refuses the
+// pseudo-version form (426: version not determined).
+func describeVersion(v string) string {
+	if m := pseudoVersion.FindStringSubmatch(v); m != nil {
+		if patch, err := strconv.Atoi(m[3]); err == nil && patch > 0 {
+			return fmt.Sprintf("%s.%s.%d-0-g%s", m[1], m[2], patch-1, m[4])
+		}
+	}
+
+	return strings.TrimPrefix(v, "v")
 }
 
 // sessionIdleTTL drops a session unused that long: the keys of an identity deleted in the cluster
