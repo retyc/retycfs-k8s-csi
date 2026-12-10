@@ -63,6 +63,8 @@ func main() {
 		maxEnrollments = flag.Int("max-enrollments", enroller.DefaultMaxEnrollments,
 			"enrollment requests awaiting approval that the enroller polls the Retyc API for at once, "+
 				"each one until it is answered or expires; the others wait (enroller mode only, at least 1)")
+		enableSnapshots = flag.Bool("enable-snapshots", false,
+			"experimental: snapshots of volumes, and volumes restored from one (controller mode only)")
 	)
 	klog.InitFlags(nil)
 	flag.Parse()
@@ -71,7 +73,7 @@ func main() {
 		mode: *mode, endpoint: *endpoint, nodeID: *nodeID,
 		mountConfig: *mountConfig, namespace: *namespace, httpEndpoint: *httpEndpoint,
 		identityDir: *identityDir, defaultOrg: *defaultOrg, clusterName: *clusterName,
-		maxEnrollments: *maxEnrollments,
+		maxEnrollments: *maxEnrollments, snapshots: *enableSnapshots,
 	}
 	if err := run(opts); err != nil {
 		// Not klog.Fatal: it dumps the stacks of every goroutine, which buries a configuration error.
@@ -85,6 +87,7 @@ type options struct {
 	mode, endpoint, nodeID, mountConfig, namespace, httpEndpoint, identityDir string
 	defaultOrg, clusterName                                                   string
 	maxEnrollments                                                            int
+	snapshots                                                                 bool
 }
 
 // defaultIdentity reads the default identity from dir and fails unless it is complete.
@@ -132,7 +135,9 @@ func run(o options) error {
 			return err
 		}
 		events, flushEvents := eventRecorder(kube, driver.DriverName+"-controller", "")
-		controller := &driver.ControllerServer{Retyc: retyc, IdentityDir: o.identityDir, Kube: kube, Events: events}
+		controller := &driver.ControllerServer{
+			Retyc: retyc, IdentityDir: o.identityDir, Kube: kube, Events: events, Snapshots: o.snapshots,
+		}
 		csi.RegisterControllerServer(server, controller)
 		// After the gRPC server stops: the initial members being added, then their Events.
 		defer flushEvents()
