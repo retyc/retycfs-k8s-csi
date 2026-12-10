@@ -7,7 +7,7 @@ require (
 	github.com/container-storage-interface/spec v1.11.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/retyc/retyc-cli/core v1.7.2
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 	k8s.io/api v0.37.3
