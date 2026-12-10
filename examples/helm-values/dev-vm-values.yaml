@@ -18,6 +18,13 @@ controller:
     - ip: '192.168.57.1'
       hostnames: ['api.triplesfer.traefik.me', 'auth.triplesfer.traefik.me']
 
+# Experimental snapshots: the test VM installs the snapshot CRDs and the snapshot-controller
+# (vm/cloud-init-server.yaml); TestSnapshot needs them.
+experimental:
+  snapshots: true
+snapshots:
+  enabled: true
+
 # Enrolls the machine accounts against the dev API, like the controller.
 enroller:
   extraEnv:

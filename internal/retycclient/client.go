@@ -238,6 +238,15 @@ type Space struct {
 	// Role is the identity's role in the storage space: RoleOwner for the spaces it created (or was
 	// given). Empty when the API predates the field.
 	Role string
+	// SourceSnapshotID is the snapshot the storage space was restored from, nil when it was not
+	// restored.
+	SourceSnapshotID *string
+	// RestoreStatus is RestoreRestoring while the space is being restored from a snapshot,
+	// RestoreFailed when the restore gave up, "" otherwise. The space refuses writes while set.
+	RestoreStatus string
+	// SnapshotsCount is the number of snapshots the space holds: only GetSpace reports it, nil
+	// elsewhere and on an API that predates snapshots.
+	SnapshotsCount *int
 }
 
 // SpaceList is the result of ListSpaces.
@@ -254,11 +263,8 @@ func (c *Client) ListSpaces(ctx context.Context) (*SpaceList, error) {
 			return err
 		}
 		list.Items = make([]Space, 0, len(result.Items))
-		for _, d := range result.Items {
-			list.Items = append(list.Items, Space{
-				ID: d.ID, Title: d.Title, CreatedAt: d.CreatedAt,
-				StorageCapacity: d.StorageCapacity, VersioningEnabled: d.VersioningEnabled, Role: d.Role,
-			})
+		for i := range result.Items {
+			list.Items = append(list.Items, spaceOf(&result.Items[i]))
 		}
 
 		return nil

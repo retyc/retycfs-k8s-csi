@@ -1,7 +1,7 @@
-# Controller: csi-provisioner, csi-resizer and the driver, which calls the Retyc API as the
-# identities (the Retyc library, keys in memory only). Non-root with a read-only root filesystem by
-# default (controller.podSecurityContext, controller.securityContext): the three containers share
-# the socket's emptyDir; no file of an identity is written.
+# Controller: csi-provisioner, csi-resizer, csi-snapshotter (snapshots.enabled) and the driver,
+# which calls the Retyc API as the identities (the Retyc library, keys in memory only). Non-root with
+# a read-only root filesystem by default (controller.podSecurityContext, controller.securityContext):
+# the containers share the socket's emptyDir; no file of an identity is written.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -106,6 +106,30 @@ spec:
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
+        {{- if eq (include "retycfs-csi.snapshotsEnabled" .) "true" }}
+        - name: csi-snapshotter
+          image: "{{ .Values.controller.snapshotter.image.repository }}:{{ .Values.controller.snapshotter.image.tag }}"
+          imagePullPolicy: {{ .Values.controller.snapshotter.image.pullPolicy }}
+          args:
+            - --csi-address=/csi/csi.sock
+            # A snapshot goes through the Retyc API (token refresh, round-trips): 1 min by default.
+            - --timeout=60s
+            {{- if and (eq (include "retycfs-csi.sidecarLeaderElection" (dict "args" .Values.controller.snapshotter.extraArgs "replicas" .Values.controller.replicas)) "true") (ne (include "retycfs-csi.hasLeaderElectionArg" .Values.controller.snapshotter.extraArgs) "true") }}
+            - --leader-election
+            {{- end }}
+            {{- range .Values.controller.snapshotter.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.controller.snapshotter.resources | nindent 12 }}
+          {{- with .Values.controller.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        {{- end }}
         - name: retycfs-csi-controller
           image: {{ include "retycfs-csi.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -115,6 +139,9 @@ spec:
             - --http-endpoint=:{{ .Values.healthPort }}
             - -v={{ .Values.logLevel }}
             {{- include "retycfs-csi.identityArgs" . | nindent 12 }}
+            {{- if eq (include "retycfs-csi.snapshotsEnabled" .) "true" }}
+            - --enable-snapshots
+            {{- end }}
             {{- range .Values.controller.extraArgs }}
             - {{ . | quote }}
             {{- end }}

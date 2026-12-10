@@ -1,7 +1,8 @@
 // Package retyctest is a fake Retyc identity provider and API, over TLS, for the tests of
 // retycclient and of its callers. It serves what the driver's client calls: the machine token
 // endpoint (client_credentials), the storage space routes (create, list, get, update, delete,
-// members and rekey), the quota, the active key, the organization key, and the machine enrollment.
+// members and rekey), their snapshots (take, list, get, delete, restore), the quota, the active
+// key, the organization key, and the machine enrollment.
 //
 // The fake keeps a little state (identities, storage spaces, members) and does real AGE
 // cryptography where the client checks it: a storage space's session key is encrypted for its
@@ -55,6 +56,13 @@ const (
 	RouteRekey          = "PUT /dataroom/{id}/users/rekey"
 	RouteEnrollCreate   = "POST /machine/enrollments"
 	RouteEnrollGet      = "GET /machine/enrollments/{id}"
+	// RouteCreateSnapshot and RouteListSnapshots are routes of a storage space; RouteGetSnapshot and
+	// RouteDeleteSnapshot those of a snapshot. A restore is a RouteCreateSpace whose body carries
+	// source_snapshot_id.
+	RouteCreateSnapshot = "POST /dataroom/{id}/snapshot"
+	RouteListSnapshots  = "GET /dataroom/{id}/snapshots"
+	RouteGetSnapshot    = "GET /dataroom/snapshot/{sid}"
+	RouteDeleteSnapshot = "DELETE /dataroom/snapshot/{sid}"
 )
 
 // OrganizationID is the organization of every identity of the fake.
@@ -148,12 +156,18 @@ type Server struct {
 	tokenSeq   int
 	spaces     map[string]*space
 	spaceSeq   int
-	quotas     map[string]api.UserQuota
-	orgKey     *age.HybridIdentity
-	fail       map[string]Response
-	failOnce   map[string][]Response
-	delay      map[string]time.Duration
-	log        []Request
+	snapshots  map[string]*api.DataroomSnapshot
+	snapSeq    int
+	// snapshotSize is the size of the snapshots taken; restoreStatus the status of the spaces
+	// restored (see SetSnapshotSize, SetRestoreStatus).
+	snapshotSize  int64
+	restoreStatus string
+	quotas        map[string]api.UserQuota
+	orgKey        *age.HybridIdentity
+	fail          map[string]Response
+	failOnce      map[string][]Response
+	delay         map[string]time.Duration
+	log           []Request
 
 	enrollState string
 	enrollSeq   int
@@ -165,8 +179,9 @@ func New(t testing.TB) *Server {
 	t.Helper()
 	s := &Server{
 		machines: map[string]*machine{}, tokens: map[string]string{}, tokenCalls: map[string]int{},
-		spaces: map[string]*space{}, quotas: map[string]api.UserQuota{},
-		fail: map[string]Response{}, failOnce: map[string][]Response{}, delay: map[string]time.Duration{},
+		spaces: map[string]*space{}, quotas: map[string]api.UserQuota{}, snapshots: map[string]*api.DataroomSnapshot{},
+		restoreStatus: api.RestoreStatusRestoring,
+		fail:          map[string]Response{}, failOnce: map[string][]Response{}, delay: map[string]time.Duration{},
 		enrollState: api.EnrollmentApproved, enrollments: map[string]api.EnrollmentRequest{},
 	}
 	mux := http.NewServeMux()
@@ -185,14 +200,30 @@ func New(t testing.TB) *Server {
 		RouteRekey:          s.rekey,
 		RouteEnrollCreate:   s.enrollCreate,
 		RouteEnrollGet:      s.enrollGet,
+		RouteCreateSnapshot: s.createSnapshot,
+		RouteListSnapshots:  s.listSnapshots,
 	} {
 		mux.Handle(route, s.wrap(route, h))
 	}
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	notFound := func(w http.ResponseWriter, r *http.Request) {
 		s.record(r)
 		writeError(w, Response{Status: http.StatusNotFound, Detail: "no route " + r.Method + " " + r.URL.Path})
-	})
-	s.srv = httptest.NewTLSServer(mux)
+	}
+	mux.HandleFunc("/", notFound)
+	// The routes of a snapshot, /dataroom/snapshot/{sid}, conflict in one mux with those of a storage
+	// space, /dataroom/{id}/users: they get their own.
+	snapMux := http.NewServeMux()
+	snapMux.Handle(RouteGetSnapshot, s.wrap(RouteGetSnapshot, s.getSnapshot))
+	snapMux.Handle(RouteDeleteSnapshot, s.wrap(RouteDeleteSnapshot, s.deleteSnapshot))
+	snapMux.HandleFunc("/", notFound)
+	s.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/dataroom/snapshot/") {
+			snapMux.ServeHTTP(w, r)
+
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
 	t.Cleanup(s.srv.Close)
 
 	return s
@@ -461,6 +492,83 @@ func (s *Server) Space(id string) (d api.Dataroom, members []Member, rekeys []st
 	return sp.d, slices.Clone(sp.members), slices.Clone(sp.rekeys), true
 }
 
+// SetSnapshotSize sets the size of the snapshots taken from now on.
+func (s *Server) SetSnapshotSize(size int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.snapshotSize = size
+}
+
+// SetRestoreStatus sets the restore status of the storage spaces restored from now on: "restoring"
+// by default, "" for a restore over at once.
+func (s *Server) SetRestoreStatus(status string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.restoreStatus = status
+}
+
+// SetSpaceRestoreStatus sets the restore status of storage space id ("" once done).
+func (s *Server) SetSpaceRestoreStatus(t testing.TB, id, status string) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sp, ok := s.spaces[id]
+	if !ok {
+		t.Fatalf("no storage space %s", id)
+	}
+	sp.d.RestoreStatus = nil
+	if status != "" {
+		sp.d.RestoreStatus = &status
+	}
+}
+
+// AddSnapshot adds a snapshot of storage space spaceID, as if it had been taken, and returns it.
+func (s *Server) AddSnapshot(t testing.TB, spaceID, name string, size int64) api.DataroomSnapshot {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.spaces[spaceID]; !ok {
+		t.Fatalf("no storage space %s", spaceID)
+	}
+
+	return *s.addSnapshotLocked(spaceID, name, size)
+}
+
+func (s *Server) addSnapshotLocked(spaceID, name string, size int64) *api.DataroomSnapshot {
+	s.snapSeq++
+	snap := &api.DataroomSnapshot{
+		ID: "snap-" + strconv.Itoa(s.snapSeq), DataroomID: spaceID, Name: name, CreatedAt: time.Now().UTC(), Size: size,
+	}
+	s.snapshots[snap.ID] = snap
+
+	return snap
+}
+
+// Snapshots returns the snapshots stored, by ID.
+func (s *Server) Snapshots() map[string]api.DataroomSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]api.DataroomSnapshot, len(s.snapshots))
+	for id, snap := range s.snapshots {
+		out[id] = *snap
+	}
+
+	return out
+}
+
+// snapshotsOfLocked returns the snapshots of storage space id, oldest first.
+func (s *Server) snapshotsOfLocked(id string) []api.DataroomSnapshot {
+	var out []api.DataroomSnapshot
+	for _, snap := range s.snapshots {
+		if snap.DataroomID == id {
+			out = append(out, *snap)
+		}
+	}
+	slices.SortFunc(out, func(a, b api.DataroomSnapshot) int { return strings.Compare(a.ID, b.ID) })
+
+	return out
+}
+
 // — Plumbing ————————————————————————————————————————————————————————————————————————————
 
 // wrap logs the request, applies the programmed delay and failure, then runs h.
@@ -688,10 +796,17 @@ func (s *Server) createSpace(w http.ResponseWriter, r *http.Request) {
 		MasterPublicKey      string  `json:"master_public_key"`
 		VersioningEnabled    *bool   `json:"versioning_enabled"`
 		StorageCapacity      *int64  `json:"storage_capacity"`
+		SourceSnapshotID     string  `json:"source_snapshot_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Title == "" ||
 		body.SessionPrivateKeyEnc == "" || body.SessionPublicKey == "" {
 		writeError(w, Response{Status: http.StatusUnprocessableEntity, Detail: "invalid body"})
+
+		return
+	}
+	if body.SourceSnapshotID != "" {
+		s.restoreSpace(w, m, body.Title, body.SourceSnapshotID, body.SessionPublicKey, body.SessionPrivateKeyEnc,
+			body.MasterPublicKey, body.StorageCapacity, body.VersioningEnabled)
 
 		return
 	}
@@ -722,7 +837,9 @@ func (s *Server) getSpace(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if sp := s.spaceOfLocked(w, r, m); sp != nil {
-		writeJSON(w, http.StatusOK, sp.d)
+		d := sp.d
+		d.SnapshotsCount = new(len(s.snapshotsOfLocked(d.ID)))
+		writeJSON(w, http.StatusOK, d)
 	}
 }
 
@@ -773,6 +890,17 @@ func (s *Server) deleteSpace(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if sp := s.spaceOfLocked(w, r, m); sp != nil {
+		for _, snap := range s.snapshotsOfLocked(sp.d.ID) {
+			if s.restoringLocked(snap.ID) {
+				writeError(w, Response{Status: http.StatusConflict, Code: api.CodeSnapshotRestoring, Detail: "restoring"})
+
+				return
+			}
+		}
+		// The API deletes the snapshots of a storage space with it.
+		for _, snap := range s.snapshotsOfLocked(sp.d.ID) {
+			delete(s.snapshots, snap.ID)
+		}
 		delete(s.spaces, sp.d.ID)
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -828,6 +956,11 @@ func (s *Server) addMember(w http.ResponseWriter, r *http.Request) {
 	if sp == nil {
 		return
 	}
+	if sp.d.Restoring() {
+		writeError(w, Response{Status: http.StatusConflict, Code: api.CodeDataroomNotRestored, Detail: "restoring"})
+
+		return
+	}
 	sp.members = append(sp.members, Member{Email: body.Email, Role: body.Role, Key: key})
 	pub := key.Recipient().String()
 	writeJSON(w, http.StatusOK, api.DataroomUser{
@@ -852,6 +985,11 @@ func (s *Server) rekey(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	sp := s.spaceOfLocked(w, r, m)
 	if sp == nil {
+		return
+	}
+	if sp.d.Restoring() {
+		writeError(w, Response{Status: http.StatusConflict, Code: api.CodeDataroomNotRestored, Detail: "restoring"})
+
 		return
 	}
 	sp.rekeys = append(sp.rekeys, body.Enc)
@@ -905,4 +1043,199 @@ func (s *Server) enrollGet(w http.ResponseWriter, r *http.Request) {
 		State: api.EnrollmentApproved, MachineID: &machineID, OrganizationID: &org, ClientID: &clientID,
 		Issuer: &issuer, TokenEndpoint: &endpoint,
 	})
+}
+
+// — Snapshots —————————————————————————————————————————————————————————————————————————————
+
+// ownedSpaceLocked returns the storage space of the request's {id} when m owns it; otherwise it
+// writes the API's refusal (404, or 403 ROLE_FORBIDDEN to a member) and returns nil.
+func (s *Server) ownedSpaceLocked(w http.ResponseWriter, r *http.Request, m *machine) *space {
+	sp := s.spaceOfLocked(w, r, m)
+	if sp == nil {
+		return nil
+	}
+	if sp.owner != m.clientID {
+		writeError(w, Response{Status: http.StatusForbidden, Code: api.CodeRoleForbidden, Detail: "owner or admin"})
+
+		return nil
+	}
+
+	return sp
+}
+
+// snapshotOfLocked returns the snapshot of the request's {sid} when m owns its storage space, or
+// nil once the API's refusal is written: 404 SNAPSHOT_NOT_FOUND only when it does not exist; one
+// the caller cannot manage is 403, NOT_A_MEMBER or ROLE_FORBIDDEN, as the API answers.
+func (s *Server) snapshotOfLocked(w http.ResponseWriter, r *http.Request, m *machine) *api.DataroomSnapshot {
+	return s.snapshotByIDLocked(w, r.PathValue("sid"), m)
+}
+
+func (s *Server) snapshotByIDLocked(w http.ResponseWriter, id string, m *machine) *api.DataroomSnapshot {
+	snap, ok := s.snapshots[id]
+	if !ok {
+		writeError(w, Response{Status: http.StatusNotFound, Code: api.CodeSnapshotNotFound, Detail: "Snapshot not found"})
+
+		return nil
+	}
+	sp := s.spaces[snap.DataroomID]
+	switch {
+	case sp == nil:
+		writeError(w, Response{Status: http.StatusNotFound, Code: api.CodeDataroomNotFound, Detail: "Dataroom not found"})
+	case sp.owner == m.clientID:
+		return snap
+	case slices.ContainsFunc(sp.members, func(mb Member) bool { return mb.Email == m.clientID }):
+		writeError(w, Response{Status: http.StatusForbidden, Code: api.CodeRoleForbidden, Detail: "owner or admin"})
+	default:
+		writeError(w, Response{Status: http.StatusForbidden, Code: api.CodeNotAMember, Detail: "not a member"})
+	}
+
+	return nil
+}
+
+// restoringLocked reports whether a storage space is still being restored from snapshot id.
+func (s *Server) restoringLocked(id string) bool {
+	for _, sp := range s.spaces {
+		if sp.d.SourceSnapshotID != nil && *sp.d.SourceSnapshotID == id &&
+			sp.d.RestoreStatus != nil && *sp.d.RestoreStatus == api.RestoreStatusRestoring {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
+	m := s.caller(w, r)
+	if m == nil {
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Name == "" {
+		writeError(w, Response{Status: http.StatusUnprocessableEntity, Detail: "invalid body"})
+
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sp := s.ownedSpaceLocked(w, r, m)
+	if sp == nil {
+		return
+	}
+	for _, snap := range s.snapshotsOfLocked(sp.d.ID) {
+		if snap.Name == body.Name {
+			writeError(w, Response{
+				Status: http.StatusConflict, Code: api.CodeSnapshotNameTaken, Detail: "name taken",
+				Header: map[string]string{"X-Data-ID": snap.ID},
+			})
+
+			return
+		}
+	}
+	writeJSON(w, http.StatusCreated, s.addSnapshotLocked(sp.d.ID, body.Name, s.snapshotSize))
+}
+
+func (s *Server) listSnapshots(w http.ResponseWriter, r *http.Request) {
+	m := s.caller(w, r)
+	if m == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sp := s.ownedSpaceLocked(w, r, m)
+	if sp == nil {
+		return
+	}
+	items := s.snapshotsOfLocked(sp.d.ID)
+	if items == nil {
+		items = []api.DataroomSnapshot{}
+	}
+	writeJSON(w, http.StatusOK, api.DataroomSnapshotPage{Items: items, Total: len(items), Page: 1, Pages: 1})
+}
+
+func (s *Server) getSnapshot(w http.ResponseWriter, r *http.Request) {
+	m := s.caller(w, r)
+	if m == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if snap := s.snapshotOfLocked(w, r, m); snap != nil {
+		writeJSON(w, http.StatusOK, snap)
+	}
+}
+
+func (s *Server) deleteSnapshot(w http.ResponseWriter, r *http.Request) {
+	m := s.caller(w, r)
+	if m == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snap := s.snapshotOfLocked(w, r, m)
+	if snap == nil {
+		return
+	}
+	if s.restoringLocked(snap.ID) {
+		writeError(w, Response{Status: http.StatusConflict, Code: api.CodeSnapshotRestoring, Detail: "restoring"})
+
+		return
+	}
+	delete(s.snapshots, snap.ID)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// restoreSpace is POST /dataroom with source_snapshot_id: the restore of a snapshot into a new
+// storage space owned by m, read-only while its restore status is set (see SetRestoreStatus). The
+// same title restored again by the same owner answers the space already restored, 200.
+func (s *Server) restoreSpace(
+	w http.ResponseWriter, m *machine, title, snapshotID, sessionPublic, sessionPrivateEnc, masterKey string,
+	capacity *int64, versioning *bool,
+) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snap := s.snapshotByIDLocked(w, snapshotID, m)
+	if snap == nil {
+		return
+	}
+	src := s.spaces[snap.DataroomID]
+	for _, sp := range s.spaces {
+		if sp.owner == m.clientID && sp.d.Title == title && sp.d.SourceSnapshotID != nil {
+			writeJSON(w, http.StatusOK, sp.d)
+
+			return
+		}
+	}
+	if masterKey != "" && (s.orgKey == nil || s.orgKey.Recipient().String() != masterKey) {
+		writeError(w, Response{Status: http.StatusConflict, Code: api.CodeMasterKeyMismatch, Detail: "mismatch"})
+
+		return
+	}
+	if sessionPublic != src.d.SessionPublicKey {
+		writeError(w, Response{Status: http.StatusUnprocessableEntity, Code: api.CodeRestoreSessionKeyMismatch,
+			Detail: "session key mismatch"})
+
+		return
+	}
+	if capacity != nil && *capacity < snap.Size {
+		writeError(w, Response{Status: http.StatusBadRequest, Code: api.CodeRestoreCapacityTooSmall, Detail: "too small"})
+
+		return
+	}
+	s.spaceSeq++
+	d := api.Dataroom{
+		ID: "dr-new-" + strconv.Itoa(s.spaceSeq), Title: title, SessionPublicKey: sessionPublic,
+		SessionPrivateKeyEnc: sessionPrivateEnc, NodeNameSaltEnc: src.d.NodeNameSaltEnc,
+		CreatedAt: time.Now().UTC(), Role: "owner", Status: "active", StorageCapacity: capacity,
+		VersioningEnabled: src.d.VersioningEnabled, SourceSnapshotID: &snap.ID,
+	}
+	if versioning != nil {
+		d.VersioningEnabled = versioning
+	}
+	if s.restoreStatus != "" {
+		d.RestoreStatus = new(s.restoreStatus)
+	}
+	s.spaces[d.ID] = &space{d: d, owner: m.clientID}
+	writeJSON(w, http.StatusAccepted, d)
 }

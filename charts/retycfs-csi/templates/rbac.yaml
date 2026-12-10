@@ -27,6 +27,13 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
+  {{- if eq (include "retycfs-csi.snapshotsEnabled" .) "true" }}
+  # A claim restored from a VolumeSnapshot. (The driver also lists the PVs, with the rule above: the
+  # PV of a volume snapshotted names its identity.)
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots", "volumesnapshotcontents"]
+    verbs: ["get", "list"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -85,10 +92,49 @@ roleRef:
   kind: ClusterRole
   name: {{ include "retycfs-csi.fullname" . }}-resizer
   apiGroup: rbac.authorization.k8s.io
+{{- if eq (include "retycfs-csi.snapshotsEnabled" .) "true" }}
+---
+# Standard external-snapshotter permissions (csi-snapshotter sidecar).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "retycfs-csi.fullname" . }}-snapshotter
+  labels:
+    {{- include "retycfs-csi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list", "watch", "create", "update", "patch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents/status"]
+    verbs: ["update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "retycfs-csi.fullname" . }}-snapshotter
+  labels:
+    {{- include "retycfs-csi.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "retycfs-csi.controller.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: ClusterRole
+  name: {{ include "retycfs-csi.fullname" . }}-snapshotter
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}
 {{- if eq (include "retycfs-csi.usesTenantSecrets" .) "true" }}
 ---
 # Tenant StorageClasses: csi-provisioner and csi-resizer read the tenants' identities, Secrets of
-# the driver's namespace only (never the tenants' namespaces).
+# the driver's namespace only (never the tenants' namespaces); with snapshots, the driver reads the
+# one a tenant volume's PV names to snapshot it, and to delete the snapshot (its ID names it).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -150,8 +196,8 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
 {{- if eq (include "retycfs-csi.leaderElection" .) "true" }}
 ---
-# Leader election of csi-provisioner and csi-resizer (more than one controller replica): their
-# leases live in the driver's namespace.
+# Leader election of csi-provisioner, csi-resizer and csi-snapshotter (more than one controller
+# replica): their leases live in the driver's namespace.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

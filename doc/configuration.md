@@ -198,6 +198,87 @@ kubectl patch pvc shared-docs -p '{"spec":{"volumeAttributesClassName":"retycfs-
 file deletes its older versions. For a tenant class, the resizer authenticates with the controller-expand secret. See
 [`examples/manifests/volume-attributes-class.yaml`](../examples/manifests/volume-attributes-class.yaml).
 
+## Snapshots (experimental)
+
+`snapshots.enabled: true` adds csi-snapshotter to the controller and enables `VolumeSnapshot`s of the volumes and claims
+restored from one. It is experimental: the behaviour may change, and the chart refuses it without
+`experimental.snapshots: true`, which says so (that value goes once snapshots are stable). It needs:
+
+```yaml
+experimental:
+  snapshots: true
+snapshots:
+  enabled: true
+```
+
+
+- the snapshot CRDs (`snapshot.storage.k8s.io/v1`) and the snapshot-controller, installed once per cluster from
+  [kubernetes-csi/external-snapshotter](https://github.com/kubernetes-csi/external-snapshotter) (many distributions ship
+  them). The chart does not install them: CRDs a chart ships are never upgraded by Helm, and two drivers of one cluster
+  would fight over them. Without them, the install fails on the VolumeSnapshotClasses (`no matches for kind
+  "VolumeSnapshotClass"`);
+- a Retyc plan that includes snapshots (`SNAPSHOTS_NOT_IN_PLAN` otherwise, `FailedPrecondition`).
+
+The chart renders the VolumeSnapshotClasses of `snapshots.volumeSnapshotClasses`, by default one, `retycfs-snapshot`, the default
+class of the driver. It serves every volume, tenant or not: a snapshot is taken by the identity that owns the volume's
+storage space, the one of the Secret its PV names (a tenant class's, `retycfs-identity-<claim namespace>`), otherwise
+the cluster-wide identity. The ID of a tenant's snapshot carries that Secret (`<namespace>/<name>/<Retyc ID>`), which
+csi-snapshotter alone keeps to delete it: a snapshot whose RetycIdentity was deleted waits for it
+(`FailedPrecondition`).
+
+```yaml
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: shared-docs-monday
+spec:
+  volumeSnapshotClassName: retycfs-snapshot
+  source:
+    persistentVolumeClaimName: shared-docs
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shared-docs-restored
+  annotations:
+    csi.retycfs.com/uid: "1000"
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: retycfs-rwx
+  dataSource:
+    apiGroup: snapshot.storage.k8s.io
+    kind: VolumeSnapshot
+    name: shared-docs-monday
+  resources:
+    requests:
+      storage: 20Gi
+```
+
+- **What a snapshot holds.** The storage space as the Retyc API holds it at that instant, taken at once: the last
+  complete version of each file. A file a pod still has open, or wrote without `close`/`fsync`, is not uploaded yet and
+  is not in it: stop the writes for an exact snapshot (there is no freeze on a FUSE mount). The VolumeSnapshot is ready
+  as soon as it is created; its `restoreSize` is the encrypted size of its files.
+- **Restoring** creates a new storage space (never in place), titled after the new PV, with the claim's request as
+  reservation (at least the snapshot's size, 20 GiB floor). The API copies the files in the background: the claim stays
+  `Pending` until the copy is over, with `ProvisioningFailed` events saying it is being restored (the provisioner
+  retries with its backoff, up to 5 min apart). A copy that fails is not resumed: the driver deletes the storage space
+  and restores again (`RestoreFailed` event). The `csi.retycfs.com/initial-members` are added once the copy is over;
+  the members of the snapshot's storage space are not copied.
+- **Deleting a volume that has snapshots is refused.** Retyc deletes the snapshots of a storage space with it, which
+  would leave VolumeSnapshots ready to use but impossible to restore. `DeleteVolume` answers `FailedPrecondition` and
+  the PV stays `Released` until the volume's snapshots are deleted (its VolumeSnapshots, or `retyc space snapshot rm`
+  for those taken outside Kubernetes); the provisioner then deletes it. A snapshot cannot be deleted while a claim is
+  still being restored from it.
+- **A claim deleted while it is restored** has its storage space deleted at the provisioner's next retry. A restore by
+  an identity that does not own the snapshot's storage space is refused (`PermissionDenied`): the class of the restored
+  claim must be that of the snapshot's volume.
+- **Turning snapshots off** removes csi-snapshotter and the guard of `DeleteVolume`: the VolumeSnapshots left stay
+  ready to use, but deleting their volume deletes their snapshots in Retyc. Delete the VolumeSnapshots first.
+- **Not supported:** cloning a claim (`dataSource` of kind PersistentVolumeClaim), `ListSnapshots` (pre-provisioned
+  VolumeSnapshotContents are not checked), group snapshots.
+
+See [`examples/manifests/snapshot.yaml`](../examples/manifests/snapshot.yaml).
+
 ## StorageClasses
 
 The chart ships three classes (`storageClasses` value), all with `allowVolumeExpansion: true`:
@@ -581,6 +662,10 @@ invalid claim at `CreateVolume` (`InvalidArgument`) or at stage.
 | `controller.affinity` / `topologySpreadConstraints`    | `{}` / `[]` | spread the replicas (an anti-affinity example is in `values.yaml`)                                                                   |
 | `controller.extraEnv` / `extraVolumes` / `hostAliases` |             | egress proxy, private CA bundle, extra hosts                                                                                         |
 | `controller.podSecurityContext` / `securityContext`    | non-root    | user 65532 with `fsGroup`, no capability, read-only root filesystem; `null` goes back to root                                          |
+| `snapshots.enabled`                                    | `false`     | csi-snapshotter, the driver's snapshots and their VolumeSnapshotClasses (see [Snapshots](#snapshots-experimental))                  |
+| `snapshots.volumeSnapshotClasses`                      | one class   | `name`, `deletionPolicy`, `isDefault`, `annotations`                                                                                 |
+| `experimental.snapshots`                               | `false`     | accepts the snapshots as experimental: required by `snapshots.enabled`, removed once they are stable                                 |
+| `controller.snapshotter.*`                             | `csi-snapshotter:v8.7.1` | image, `extraArgs` and resources of csi-snapshotter                                                                     |
 
 ### Namespace
 
@@ -610,6 +695,7 @@ account's keys, and `kube-system` usually has many other readers (NOTES warns).
 | `--default-organization-id` |                                             | organization UUID of the `RetycIdentity` without `spec.organizationID`; another value fails the start (enroller mode) |
 | `--cluster-name`            | `kubernetes`                                | prefix of the machines' default display name, shortened to fit 63 characters with the namespace (enroller mode) |
 | `--max-enrollments`         | `6`                                         | enrollments polled at once, the others wait; at least 1, or the start fails (enroller mode)         |
+| `--enable-snapshots`        | `false`                                     | experimental: snapshots of volumes and volumes restored from one (controller mode, `snapshots.enabled`)              |
 
 `klog` flags (`-v`, `--logtostderr`, ...) are accepted as well. The three modes need an in-cluster Kubernetes client:
 the

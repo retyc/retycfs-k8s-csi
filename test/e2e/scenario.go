@@ -104,6 +104,26 @@ type Claim struct {
 // annotation, and waits for it to be bound.
 func (s *Scenario) NewClaim(name string, annotations map[string]string) Claim {
 	s.T.Helper()
+
+	return s.newClaim(name, annotations, nil, 3*time.Minute)
+}
+
+// NewClaimFromSnapshot creates a claim as NewClaim does, restored from the VolumeSnapshot snapshot
+// of the scenario, and waits up to bind for it to be bound: a restore stays Pending until the API
+// has copied the files.
+func (s *Scenario) NewClaimFromSnapshot(name, snapshot string, bind time.Duration) Claim {
+	s.T.Helper()
+	group := "snapshot.storage.k8s.io"
+
+	return s.newClaim(name, nil, &corev1.TypedLocalObjectReference{
+		APIGroup: &group, Kind: "VolumeSnapshot", Name: snapshot,
+	}, bind)
+}
+
+func (s *Scenario) newClaim(
+	name string, annotations map[string]string, source *corev1.TypedLocalObjectReference, bind time.Duration,
+) Claim {
+	s.T.Helper()
 	ann := map[string]string{
 		"csi.retycfs.com/uid":       strconv.Itoa(ownerUID),
 		"csi.retycfs.com/cache-ttl": cacheTTL.String(),
@@ -117,6 +137,7 @@ func (s *Scenario) NewClaim(name string, annotations map[string]string) Claim {
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
 			StorageClassName: &sc,
+			DataSource:       source,
 			Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
 				corev1.ResourceStorage: resource.MustParse("1Gi"),
 			}},
@@ -126,7 +147,7 @@ func (s *Scenario) NewClaim(name string, annotations map[string]string) Claim {
 		s.T.Fatalf("creating claim %s: %v", name, err)
 	}
 	var c Claim
-	err := poll(s.Ctx, 3*time.Minute, 2*time.Second, func(ctx context.Context) (bool, error) {
+	err := poll(s.Ctx, bind, 2*time.Second, func(ctx context.Context) (bool, error) {
 		got, err := s.Kube.CoreV1().PersistentVolumeClaims(s.NS).Get(ctx, name, metav1.GetOptions{})
 		if err != nil || got.Status.Phase != corev1.ClaimBound {
 			return false, err

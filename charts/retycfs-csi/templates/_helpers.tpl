@@ -104,6 +104,19 @@ True when at least one StorageClass uses per-namespace identities.
 {{- end }}
 
 {{/*
+"true" when snapshots are enabled (snapshots.enabled). Experimental: refused without
+experimental.snapshots, the acknowledgment that they are, which goes once they are stable.
+*/}}
+{{- define "retycfs-csi.snapshotsEnabled" -}}
+{{- if .Values.snapshots.enabled }}
+{{- if not .Values.experimental.snapshots }}
+{{- fail "snapshots.enabled: snapshots are experimental, set experimental.snapshots=true to accept it" }}
+{{- end }}
+{{- true }}
+{{- end }}
+{{- end }}
+
+{{/*
 The StorageClasses this release renders, as a JSON list of names: the tenant ones, and the others
 only with a cluster-wide identity.
 */}}
@@ -175,12 +188,13 @@ Takes a dict: args (the sidecar's extraArgs) and replicas.
 {{- end }}
 
 {{/*
-"true" when csi-provisioner or csi-resizer runs with leader election (the Role on leases is then
-rendered).
+"true" when csi-provisioner, csi-resizer or csi-snapshotter (snapshots enabled) runs with leader
+election (the Role on leases is then rendered).
 */}}
 {{- define "retycfs-csi.leaderElection" -}}
 {{- $c := .Values.controller }}
-{{- or (eq (include "retycfs-csi.sidecarLeaderElection" (dict "args" $c.provisioner.extraArgs "replicas" $c.replicas)) "true") (eq (include "retycfs-csi.sidecarLeaderElection" (dict "args" $c.resizer.extraArgs "replicas" $c.replicas)) "true") }}
+{{- $snapshotter := and (eq (include "retycfs-csi.snapshotsEnabled" .) "true") (eq (include "retycfs-csi.sidecarLeaderElection" (dict "args" $c.snapshotter.extraArgs "replicas" $c.replicas)) "true") }}
+{{- or (eq (include "retycfs-csi.sidecarLeaderElection" (dict "args" $c.provisioner.extraArgs "replicas" $c.replicas)) "true") (eq (include "retycfs-csi.sidecarLeaderElection" (dict "args" $c.resizer.extraArgs "replicas" $c.replicas)) "true") $snapshotter }}
 {{- end }}
 
 {{/*

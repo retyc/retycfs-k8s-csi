@@ -75,6 +75,15 @@ write_files:
           hosts: [""]
       EOF
 
+      # The snapshot CRDs and the snapshot-controller (kube-system), which k3s does not ship: what a
+      # cluster brings for the chart's experimental snapshots (experimental.snapshots.enabled, TestSnapshot).
+      snap=https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/v8.7.1
+      for f in volumesnapshotclasses volumesnapshotcontents volumesnapshots; do
+        kubectl apply -f "$snap/client/config/crd/snapshot.storage.k8s.io_$f.yaml"
+      done
+      kubectl apply -f "$snap/deploy/kubernetes/snapshot-controller/rbac-snapshot-controller.yaml" \
+        -f "$snap/deploy/kubernetes/snapshot-controller/setup-snapshot-controller.yaml"
+
       # Prometheus, through the Prometheus Operator, scraping the driver and the mount pods
       # through the chart's PodMonitors (metrics.podMonitor in examples/helm-values/*-vm-values.yaml),
       # its UI on port 8082. Only the operator and Prometheus, scraping retycfs only: no Grafana,

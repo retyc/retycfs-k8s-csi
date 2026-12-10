@@ -45,6 +45,34 @@
         "required": ["name"]
       }
     },
+    "snapshots": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "volumeSnapshotClasses": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" },
+              "deletionPolicy": { "type": "string", "enum": ["Delete", "Retain"] },
+              "isDefault": { "type": "boolean" },
+              "annotations": { "type": "object" }
+            },
+            "required": ["name"]
+          }
+        }
+      }
+    },
+    "experimental": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "snapshots": { "type": "boolean" }
+      }
+    },
     "rbac": { "type": "object", "additionalProperties": false, "properties": { "create": { "type": "boolean" } } },
     "serviceAccount": {
       "type": "object",
@@ -115,6 +143,15 @@
           }
         },
         "resizer": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "image": { "$ref": "#/$defs/sidecarImage" },
+            "extraArgs": { "type": "array", "items": { "type": "string" } },
+            "resources": { "type": "object" }
+          }
+        },
+        "snapshotter": {
           "type": "object",
           "additionalProperties": false,
           "properties": {

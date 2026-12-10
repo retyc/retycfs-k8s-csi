@@ -250,7 +250,7 @@ func (s *NodeServer) checkDefaultIdentity(
 		return status.Error(codes.FailedPrecondition,
 			"no Kubernetes client: cannot check that the volume's StorageClass takes the driver's identity")
 	}
-	pvs, err := s.findPVs(ctx, volumeID, claim)
+	pvs, err := findPVs(ctx, s.Kube, volumeID, claim)
 	if err != nil {
 		return status.Errorf(codes.Unavailable, "volume %s: finding its PV: %v", volumeID, err)
 	}
@@ -303,11 +303,11 @@ func (s *NodeServer) checkPVIdentity(ctx context.Context, volumeID string, pv *c
 // not read in one response, held whole in the API server's and the node plugin's memory.
 const pvListPageSize = 500
 
-// findPVs returns the PVs of the driver with the volume handle: the claim's own PV first, then
-// every other one. More than one is a misconfiguration, but each must pass the check. Every PV of
-// the cluster is listed, page by page.
-func (s *NodeServer) findPVs(
-	ctx context.Context, volumeID string, claim *corev1.PersistentVolumeClaim,
+// findPVs returns the PVs of the driver with the volume handle: the claim's own PV first (claim
+// nil: none), then every other one. More than one is a misconfiguration. Every PV of the cluster
+// is listed, page by page.
+func findPVs(
+	ctx context.Context, kube kubernetes.Interface, volumeID string, claim *corev1.PersistentVolumeClaim,
 ) ([]*corev1.PersistentVolume, error) {
 	ours := func(pv *corev1.PersistentVolume) bool {
 		return pv.Spec.CSI != nil && pv.Spec.CSI.Driver == DriverName && pv.Spec.CSI.VolumeHandle == volumeID
@@ -315,7 +315,7 @@ func (s *NodeServer) findPVs(
 	var found []*corev1.PersistentVolume
 	opts := metav1.ListOptions{Limit: pvListPageSize}
 	for {
-		list, err := s.Kube.CoreV1().PersistentVolumes().List(ctx, opts)
+		list, err := kube.CoreV1().PersistentVolumes().List(ctx, opts)
 		if err != nil {
 			return nil, err
 		}

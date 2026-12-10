@@ -40,6 +40,9 @@ type ControllerServer struct {
 	// Events records on the claims what their owners must know (initial members); nil records
 	// nothing.
 	Events record.EventRecorder
+	// Snapshots enables the snapshots of volumes and the restore of a volume from one, experimental
+	// (see snapshot.go).
+	Snapshots bool
 
 	// members tracks the detached additions of initial members (see addInitialMembers), so that
 	// tests can wait for them.
@@ -109,13 +112,16 @@ func (s *ControllerServer) ControllerGetCapabilities(
 		}
 	}
 
-	return &csi.ControllerGetCapabilitiesResponse{
-		Capabilities: []*csi.ControllerServiceCapability{
-			capability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME),
-			capability(csi.ControllerServiceCapability_RPC_EXPAND_VOLUME),
-			capability(csi.ControllerServiceCapability_RPC_MODIFY_VOLUME),
-		},
-	}, nil
+	caps := []*csi.ControllerServiceCapability{
+		capability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME),
+		capability(csi.ControllerServiceCapability_RPC_EXPAND_VOLUME),
+		capability(csi.ControllerServiceCapability_RPC_MODIFY_VOLUME),
+	}
+	if s.Snapshots {
+		caps = append(caps, capability(csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT))
+	}
+
+	return &csi.ControllerGetCapabilitiesResponse{Capabilities: caps}, nil
 }
 
 // isSupportedCapability accepts any filesystem-mount access mode (single- or multi-node); block
@@ -244,11 +250,18 @@ func (s *ControllerServer) CreateVolume(
 	if err != nil {
 		return nil, err
 	}
+	snapshotID, err := s.snapshotSource(req)
+	if err != nil {
+		return nil, err
+	}
 
 	// Everything that can be refused is checked before anything is created on the Retyc side:
 	// the claim and its owner annotation first.
 	pvcName, pvcNamespace := req.GetParameters()[pvcNameParameter], req.GetParameters()[pvcNamespaceParameter]
 	pvc, members, err := s.checkClaim(ctx, pvcNamespace, pvcName)
+	if status.Code(err) == codes.NotFound && snapshotID != "" {
+		s.dropRestoreOfDeletedClaim(ctx, req.GetSecrets(), name, snapshotID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -282,6 +295,12 @@ func (s *ControllerServer) CreateVolume(
 	}
 	for _, dr := range existing.Items {
 		if dr.Title == name {
+			// A restore: provisioned once the space comes from the snapshot and its copy is over.
+			if snapshotID != "" {
+				if err := s.existingRestore(ctx, retyc, pvc, dr, snapshotID, name); err != nil {
+					return nil, err
+				}
+			}
 			// CSI: the same name with an incompatible capacity is AlreadyExists. A space
 			// without reservation (nil) is bounded by the owner's plan: nothing to compare, the
 			// requested size is reported as is.
@@ -300,7 +319,7 @@ func (s *ControllerServer) CreateVolume(
 				s.reusedSpaceMembers(ctx, retyc, pvc, dr, name, members)
 			}
 
-			return createVolumeResponse(dr.ID, reserved, pvcName, pvcNamespace), nil
+			return createVolumeResponse(dr.ID, reserved, pvcName, pvcNamespace, req.GetVolumeContentSource()), nil
 		}
 	}
 
@@ -316,23 +335,32 @@ func (s *ControllerServer) CreateVolume(
 			quota.CountDataroom, *quota.MaxCountDataroom)
 	}
 
-	// The claim's request, rounded up to the API's floor; no request, no reservation.
-	var reservation *int64
-	if capacity > 0 {
-		reservation = &capacity
+	var id string
+	if snapshotID != "" {
+		// The members are added once the copy is over: the space refuses changes until then.
+		if id, err = s.restoreVolume(ctx, retyc, pvc, snapshotID, name, capacity, versioning); err != nil {
+			return nil, err
+		}
+	} else {
+		// The claim's request, rounded up to the API's floor; no request, no reservation.
+		var reservation *int64
+		if capacity > 0 {
+			reservation = &capacity
+		}
+		result, err := retyc.CreateSpace(ctx, name, reservation, versioning)
+		if err != nil {
+			return nil, apiError(err, "creating storage space for volume %q", name)
+		}
+		id = result.ID
+		klog.Infof("CreateVolume: created storage space %q for volume %q (%d bytes)", id, name, capacity)
 	}
-	result, err := retyc.CreateSpace(ctx, name, reservation, versioning)
-	if err != nil {
-		return nil, apiError(err, "creating storage space for volume %q", name)
-	}
-	klog.Infof("CreateVolume: created storage space %q for volume %q (%d bytes)", result.ID, name, capacity)
-	s.startInitialMembers(ctx, result.ID, func(ctx context.Context) bool {
-		s.addInitialMembers(ctx, retyc, pvc, result.ID, members, 0)
+	s.startInitialMembers(ctx, id, func(ctx context.Context) bool {
+		s.addInitialMembers(ctx, retyc, pvc, id, members, 0)
 
 		return true
 	})
 
-	return createVolumeResponse(result.ID, capacity, pvcName, pvcNamespace), nil
+	return createVolumeResponse(id, capacity, pvcName, pvcNamespace, req.GetVolumeContentSource()), nil
 }
 
 // providerSecretParam is the StorageClass parameter that gives its volumes provisioner secrets: the
@@ -623,11 +651,16 @@ func (s *ControllerServer) event(pvc *corev1.PersistentVolumeClaim, eventType, r
 
 // createVolumeResponse builds the CSI response for a storage space. The requested capacity is the
 // space's reservation. VolumeContext names the claim, whose annotations NodeStageVolume reads.
-func createVolumeResponse(id string, capacity int64, pvcName, pvcNamespace string) *csi.CreateVolumeResponse {
+// source is the request's content source, echoed as CSI requires: csi-provisioner deletes a volume
+// whose claim has a data source and whose response has none.
+func createVolumeResponse(
+	id string, capacity int64, pvcName, pvcNamespace string, source *csi.VolumeContentSource,
+) *csi.CreateVolumeResponse {
 	return &csi.CreateVolumeResponse{
 		Volume: &csi.Volume{
 			VolumeId:      id,
 			CapacityBytes: capacity,
+			ContentSource: source,
 			VolumeContext: map[string]string{
 				volumeContextPVCName:   pvcName,
 				volumeContextNamespace: pvcNamespace,
@@ -648,6 +681,11 @@ func (s *ControllerServer) DeleteVolume(
 	if err != nil {
 		return nil, err
 	}
+	if s.Snapshots {
+		if err := checkNoSnapshots(ctx, retyc, id); err != nil {
+			return nil, err
+		}
+	}
 
 	_, err = retyc.DeleteSpace(ctx, id)
 	if err != nil {
@@ -658,6 +696,10 @@ func (s *ControllerServer) DeleteVolume(
 			klog.Infof("DeleteVolume: storage space %q already gone, treating as success", id)
 
 			return &csi.DeleteVolumeResponse{}, nil
+		}
+		if retycclient.IsSnapshotRestoring(err) {
+			return nil, status.Errorf(codes.FailedPrecondition, "deleting storage space %q: %v (a volume is still being "+
+				"restored from one of its snapshots)", id, err)
 		}
 
 		return nil, apiError(err, "deleting storage space %q", id)

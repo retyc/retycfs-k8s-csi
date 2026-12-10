@@ -183,6 +183,18 @@ latter says that the RPC's caller (the sidecar) is not authenticated, while here
 the Retyc API refuses, and its reactivation (or a new machine) is what it waits for. The Retyc library the driver
 links is the same release as the mount pods' retyc-cli image (`make helm-lint` checks it).
 
+With snapshots enabled (experimental, see [configuration.md](configuration.md#snapshots-experimental)):
+
+| Condition                                                                                                   | CSI code             |
+|-------------------------------------------------------------------------------------------------------------|----------------------|
+| restore still copying the files; restore failed (the storage space is deleted, the next retry restores again) | `Unavailable`        |
+| snapshot not found (deleted, or deleted with its volume); source volume not found, or without a PV         | `NotFound`           |
+| request below the snapshot's size                                                                           | `OutOfRange`         |
+| storage space of the volume's name not restored from this snapshot                                         | `AlreadyExists`      |
+| snapshots not in the owner's plan; storage space that predates them; most snapshots the plan allows; volume still holding snapshots (delete); snapshot still being restored (delete); identity Secret named by the PV or the snapshot ID not found | `FailedPrecondition` |
+| a `CreateSnapshot` of the same name is already under way, or its snapshot was deleted meanwhile            | `Aborted`            |
+| a data source other than a VolumeSnapshot, or snapshots disabled; malformed snapshot ID                    | `InvalidArgument`    |
+
 `ControllerExpandVolume` reads the storage space's reservation before setting it: the API accepts the current value
 without effect, but refuses a smaller one, and a reservation already at or above the request (enlarged elsewhere, or
 a reused storage space) must succeed with its real size.
@@ -478,7 +490,9 @@ PV's claim on another class. The driver still refuses an invalid claim at `Creat
 
 ## Limitations
 
-- **No snapshots, no block volumes.**
+- **No block volumes, no clones.** Snapshots are experimental (`snapshots.enabled`, with `experimental.snapshots`): a snapshot does not hold what a
+  mount has not uploaded yet, a restore keeps its claim `Pending` until the copy is over, and a volume with snapshots
+  is not deleted until they are (see [configuration.md](configuration.md#snapshots-experimental)).
 - **20 GiB minimum** per storage space reservation: smaller claims are rounded up.
 - **`df` follows an expand within the cache TTL.** The storage space is enlarged at once; a running mount caches the
   storage space's stats for the cache TTL (1 min by default, `csi.retycfs.com/cache-ttl`) before reporting the new size.
