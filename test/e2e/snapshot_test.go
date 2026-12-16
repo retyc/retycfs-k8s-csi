@@ -17,7 +17,7 @@ import (
 // snapshotClass is the chart's VolumeSnapshotClass of the cluster-wide identity.
 const snapshotClass = "retycfs-snapshot"
 
-// TestSnapshot (experimental, chart value snapshots.enabled): a VolumeSnapshot of a claim, then a
+// TestSnapshot (chart value snapshots.enabled): a VolumeSnapshot of a claim, then a
 // claim restored from it on the other node. The restored volume holds the dataset as it was when
 // the snapshot was taken, not what was written after, and can be written. The source volume is not
 // deleted while its snapshot exists: its PV stays Released and its storage space listed, until the

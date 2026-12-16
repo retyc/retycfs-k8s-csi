@@ -65,7 +65,7 @@ func main() {
 			"enrollment requests awaiting approval that the enroller polls the Retyc API for at once, "+
 				"each one until it is answered or expires; the others wait (enroller mode only, at least 1)")
 		enableSnapshots = flag.Bool("enable-snapshots", false,
-			"experimental: snapshots of volumes, and volumes restored from one (controller and web modes)")
+			"snapshots of volumes, and volumes restored from one (controller and web modes)")
 		webListen = flag.String("web-listen", ":8080",
 			"address of the web interface, with its /healthz and /readyz (web mode only)")
 		webAllowedHosts = flag.String("web-allowed-hosts", strings.Join(web.DefaultAllowedHosts, ","),

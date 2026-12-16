@@ -1,5 +1,5 @@
-# EXPERIMENTAL (chart values snapshots.enabled and experimental.snapshots, plus the snapshot CRDs and snapshot-controller of the
-# cluster). A VolumeSnapshot of a claim, then a new claim restored from it. The snapshot holds what
+# Requires the chart value snapshots.enabled, plus the snapshot CRDs and snapshot-controller of the
+# cluster. A VolumeSnapshot of a claim, then a new claim restored from it. The snapshot holds what
 # the Retyc API has when it is taken: stop the writes first for an exact one (files still open or not
 # flushed are not in it). The restored claim stays Pending until the API has copied every file.
 #

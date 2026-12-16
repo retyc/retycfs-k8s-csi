@@ -66,13 +66,6 @@
         }
       }
     },
-    "experimental": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "snapshots": { "type": "boolean" }
-      }
-    },
     "web": {
       "type": "object",
       "additionalProperties": false,

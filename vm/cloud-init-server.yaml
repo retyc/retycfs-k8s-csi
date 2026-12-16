@@ -83,7 +83,7 @@ write_files:
       EOF
 
       # The snapshot CRDs and the snapshot-controller (kube-system), which k3s does not ship: what a
-      # cluster brings for the chart's experimental snapshots (experimental.snapshots.enabled, TestSnapshot).
+      # cluster brings for the chart's snapshots (snapshots.enabled, TestSnapshot).
       snap=https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/v8.7.1
       for f in volumesnapshotclasses volumesnapshotcontents volumesnapshots; do
         kubectl apply -f "$snap/client/config/crd/snapshot.storage.k8s.io_$f.yaml"

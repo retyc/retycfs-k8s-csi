@@ -40,8 +40,8 @@ type ControllerServer struct {
 	// Events records on the claims what their owners must know (initial members); nil records
 	// nothing.
 	Events record.EventRecorder
-	// Snapshots enables the snapshots of volumes and the restore of a volume from one, experimental
-	// (see snapshot.go).
+	// Snapshots enables the snapshots of volumes and the restore of a volume from one (see
+	// snapshot.go).
 	Snapshots bool
 
 	// members tracks the detached additions of initial members (see addInitialMembers), so that
