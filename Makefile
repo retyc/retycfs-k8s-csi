@@ -163,6 +163,7 @@ endif
 ## Restart controller, node plugin and enroller so they pick up a freshly loaded :dev image
 ## (IfNotPresent + unchanged tag = no rollout on its own), and wait for them. Typical loop: make image-dev vm-load vm-restart
 vm-restart:
+	$(VM_SH) "if kubectl -n $(VM_NAMESPACE) get deploy/retycfs-csi-web >/dev/null 2>&1; then kubectl -n $(VM_NAMESPACE) rollout restart deploy/retycfs-csi-web; fi"
 	$(VM_SH) "kubectl -n $(VM_NAMESPACE) rollout restart deploy/retycfs-csi-controller deploy/retycfs-csi-enroller ds/retycfs-csi-node && kubectl -n $(VM_NAMESPACE) rollout status deploy/retycfs-csi-controller --timeout=180s && kubectl -n $(VM_NAMESPACE) rollout status deploy/retycfs-csi-enroller --timeout=180s && kubectl -n $(VM_NAMESPACE) rollout status ds/retycfs-csi-node --timeout=180s"
 
 ## Failure scenarios against the test cluster (test/e2e, doc/testing.md): each one creates its claims
