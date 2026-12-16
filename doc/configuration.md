@@ -200,19 +200,17 @@ kubectl patch pvc shared-docs -p '{"spec":{"volumeAttributesClassName":"retycfs-
 file deletes its older versions. For a tenant class, the resizer authenticates with the controller-expand secret. See
 [`examples/manifests/volume-attributes-class.yaml`](../examples/manifests/volume-attributes-class.yaml).
 
-## Snapshots (experimental)
+## Snapshots
 
 `snapshots.enabled: true` adds csi-snapshotter to the controller and enables `VolumeSnapshot`s of the volumes and claims
-restored from one. It is experimental: the behaviour may change, and the chart refuses it without
-`experimental.snapshots: true`, which says so (that value goes once snapshots are stable). It needs:
+restored from one:
 
 ```yaml
-experimental:
-  snapshots: true
 snapshots:
   enabled: true
 ```
 
+It needs:
 
 - the snapshot CRDs (`snapshot.storage.k8s.io/v1`) and the snapshot-controller, installed once per cluster from
   [kubernetes-csi/external-snapshotter](https://github.com/kubernetes-csi/external-snapshotter) (many distributions ship
@@ -775,9 +773,8 @@ invalid claim at `CreateVolume` (`InvalidArgument`) or at stage.
 | `controller.affinity` / `topologySpreadConstraints`    | `{}` / `[]` | spread the replicas (an anti-affinity example is in `values.yaml`)                                                                   |
 | `controller.extraEnv` / `extraVolumes` / `hostAliases` |             | egress proxy, private CA bundle, extra hosts                                                                                         |
 | `controller.podSecurityContext` / `securityContext`    | non-root    | user 65532 with `fsGroup`, no capability, read-only root filesystem; `null` goes back to root                                          |
-| `snapshots.enabled`                                    | `false`     | csi-snapshotter, the driver's snapshots and their VolumeSnapshotClasses (see [Snapshots](#snapshots-experimental))                  |
+| `snapshots.enabled`                                    | `false`     | csi-snapshotter, the driver's snapshots and their VolumeSnapshotClasses (see [Snapshots](#snapshots))                  |
 | `snapshots.volumeSnapshotClasses`                      | one class   | `name`, `deletionPolicy`, `isDefault`, `annotations`                                                                                 |
-| `experimental.snapshots`                               | `false`     | accepts the snapshots as experimental: required by `snapshots.enabled`, removed once they are stable                                 |
 | `controller.snapshotter.*`                             | `csi-snapshotter:v8.7.1` | image, `extraArgs` and resources of csi-snapshotter                                                                     |
 
 ### Namespace
@@ -808,7 +805,7 @@ account's keys, and `kube-system` usually has many other readers (NOTES warns).
 | `--default-organization-id` |                                             | organization UUID of the `RetycIdentity` without `spec.organizationID`; another value fails the start (enroller mode) |
 | `--cluster-name`            | `kubernetes`                                | prefix of the machines' default display name, shortened to fit 63 characters with the namespace (enroller mode) |
 | `--max-enrollments`         | `6`                                         | enrollments polled at once, the others wait; at least 1, or the start fails (enroller mode)         |
-| `--enable-snapshots`        | `false`                                     | experimental: snapshots of volumes and volumes restored from one (controller mode, `snapshots.enabled`)              |
+| `--enable-snapshots`        | `false`                                     | snapshots of volumes and volumes restored from one (controller mode, `snapshots.enabled`)          |
 
 `klog` flags (`-v`, `--logtostderr`, ...) are accepted as well. The three modes need an in-cluster Kubernetes client:
 the

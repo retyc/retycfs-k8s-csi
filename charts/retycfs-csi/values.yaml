@@ -56,7 +56,6 @@ storageClasses:
     tenant: true
 
 snapshots:
-  # EXPERIMENTAL: also requires `experimental.snapshots: true` (the chart refuses it otherwise).
   # Snapshots of volumes (VolumeSnapshot) and claims restored from one (`dataSource` of kind
   # VolumeSnapshot). A snapshot is the storage space as the Retyc API holds it at that instant:
   # files a pod still has open, or has not flushed, are not in it; stop the writes first for an
@@ -79,14 +78,6 @@ snapshots:
       # The default class of this driver's volumes (snapshot-controller picks it per driver).
       isDefault: true
       annotations: {}
-
-# Experimental features: off by default, their values and behaviour may change from one release
-# to the next, without a deprecation period. Each value accepts a feature as experimental: the
-# feature's own value enables it, and the chart refuses it without the acknowledgment here. A value
-# leaves this section once its feature is stable.
-experimental:
-  # -- Accept the snapshots (`snapshots.enabled`) as experimental.
-  snapshots: false
 
 rbac:
   # -- Create the RBAC of the controller, the node plugin and the enroller, and the aggregated

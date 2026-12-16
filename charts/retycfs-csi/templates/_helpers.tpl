@@ -104,14 +104,10 @@ True when at least one StorageClass uses per-namespace identities.
 {{- end }}
 
 {{/*
-"true" when snapshots are enabled (snapshots.enabled). Experimental: refused without
-experimental.snapshots, the acknowledgment that they are, which goes once they are stable.
+"true" when snapshots are enabled (snapshots.enabled).
 */}}
 {{- define "retycfs-csi.snapshotsEnabled" -}}
 {{- if .Values.snapshots.enabled }}
-{{- if not .Values.experimental.snapshots }}
-{{- fail "snapshots.enabled: snapshots are experimental, set experimental.snapshots=true to accept it" }}
-{{- end }}
 {{- true }}
 {{- end }}
 {{- end }}

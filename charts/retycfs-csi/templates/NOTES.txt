@@ -78,7 +78,7 @@ every tenant's decrypted file and folder names. Set cache.highConfidentiality=tr
 {{- end }}
 {{- if eq (include "retycfs-csi.snapshotsEnabled" .) "true" }}
 
-Snapshots (EXPERIMENTAL): VolumeSnapshotClasses {{ range $i, $c := .Values.snapshots.volumeSnapshotClasses }}{{ if $i }}, {{ end }}{{ $c.name }}{{ else }}none{{ end }}.
+Snapshots: VolumeSnapshotClasses {{ range $i, $c := .Values.snapshots.volumeSnapshotClasses }}{{ if $i }}, {{ end }}{{ $c.name }}{{ else }}none{{ end }}.
 {{- end }}
 {{- if .Values.web.enabled }}
 

@@ -1,6 +1,6 @@
 package driver
 
-// Snapshots of volumes, experimental (ControllerServer.Snapshots, the chart's snapshots.enabled):
+// Snapshots of volumes (ControllerServer.Snapshots, the chart's snapshots.enabled):
 // a VolumeSnapshot is a snapshot of the volume's storage space, which the API takes at once and
 // atomically, and a claim restored from it is a new storage space, the API copying the files in
 // the background. See doc/architecture.md, "Snapshots".

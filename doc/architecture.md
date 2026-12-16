@@ -184,7 +184,7 @@ latter says that the RPC's caller (the sidecar) is not authenticated, while here
 the Retyc API refuses, and its reactivation (or a new machine) is what it waits for. The Retyc library the driver
 links is the same release as the mount pods' retyc-cli image (`make helm-lint` checks it).
 
-With snapshots enabled (experimental, see [configuration.md](configuration.md#snapshots-experimental)):
+With snapshots enabled (see [configuration.md](configuration.md#snapshots)):
 
 | Condition                                                                                                   | CSI code             |
 |-------------------------------------------------------------------------------------------------------------|----------------------|
@@ -491,9 +491,9 @@ PV's claim on another class. The driver still refuses an invalid claim at `Creat
 
 ## Limitations
 
-- **No block volumes, no clones.** Snapshots are experimental (`snapshots.enabled`, with `experimental.snapshots`): a snapshot does not hold what a
+- **No block volumes, no clones.** With snapshots (`snapshots.enabled`), a snapshot does not hold what a
   mount has not uploaded yet, a restore keeps its claim `Pending` until the copy is over, and a volume with snapshots
-  is not deleted until they are (see [configuration.md](configuration.md#snapshots-experimental)).
+  is not deleted until they are (see [configuration.md](configuration.md#snapshots)).
 - **20 GiB minimum** per storage space reservation: smaller claims are rounded up.
 - **`df` follows an expand within the cache TTL.** The storage space is enlarged at once; a running mount caches the
   storage space's stats for the cache TTL (1 min by default, `csi.retycfs.com/cache-ttl`) before reporting the new size.
