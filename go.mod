@@ -1,6 +1,6 @@
 module github.com/retyc/retycfs-k8s-csi
 
-go 1.27.4
+go 1.27.5
 
 require (
 	filippo.io/age v1.4.0
@@ -63,7 +63,7 @@ require (
 	go.yaml.in/yaml/v2 v2.4.5 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/crypto v0.60.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
