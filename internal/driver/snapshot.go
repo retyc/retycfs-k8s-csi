@@ -424,13 +424,13 @@ func (s *ControllerServer) dropRestoreOfDeletedClaim(ctx context.Context, secret
 
 		return
 	}
-	list, err := retyc.ListSpaces(ctx)
+	list, err := liveSpaces(ctx, retyc)
 	if err != nil {
 		klog.Warningf("CreateVolume: claim of volume %q gone, its restore not looked up: %v", name, err)
 
 		return
 	}
-	for _, dr := range list.Items {
+	for _, dr := range list {
 		if dr.Title != name || dr.Role != retycclient.RoleOwner {
 			continue
 		}

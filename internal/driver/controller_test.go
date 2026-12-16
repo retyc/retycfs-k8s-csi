@@ -296,6 +296,40 @@ func TestCreateVolume_ReusesAnExistingSpace(t *testing.T) {
 	}
 }
 
+// A deleted storage space stays listed, with status deleted, until the API purges it: the controller
+// takes it for gone.
+func TestController_DeletedSpaceIsGone(t *testing.T) {
+	deleted := api.Dataroom{ID: "dr-1", Title: "pvc-1", StorageCapacity: ptr(int64(30 << 30)), Status: "deleted"}
+
+	// CreateVolume does not reuse it: a new space is created under the same name.
+	f := newFakeRetyc(t)
+	f.space("default", deleted)
+	resp, err := f.controller(claim(map[string]string{AnnotationUID: "1000"})).CreateVolume(context.Background(),
+		createRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resp.GetVolume(); got.GetVolumeId() != createdID || got.GetCapacityBytes() != 25<<30 {
+		t.Fatalf("volume = %+v, want a new storage space", got)
+	}
+
+	// ValidateVolumeCapabilities: NotFound.
+	f = newFakeRetyc(t)
+	f.space("default", deleted)
+	s := f.controller()
+	_, err = s.ValidateVolumeCapabilities(context.Background(), &csi.ValidateVolumeCapabilitiesRequest{
+		VolumeId: "dr-1", VolumeCapabilities: createRequest().GetVolumeCapabilities(),
+	})
+	wantCode(t, err, codes.NotFound)
+
+	// ControllerExpandVolume: its reservation is not reported as covering the request, the update
+	// tells NotFound.
+	_, err = s.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
+		VolumeId: "dr-1", CapacityRange: &csi.CapacityRange{RequiredBytes: 10 << 30},
+	})
+	wantCode(t, err, codes.NotFound)
+}
+
 func TestCreateVolume_ExistingSpaceCapacity(t *testing.T) {
 	ok := claim(map[string]string{AnnotationUID: "1000"})
 
