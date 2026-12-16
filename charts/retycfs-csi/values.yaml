@@ -111,6 +111,11 @@ serviceAccount:
     # service account write the identities' Secrets.
     name: ""
     annotations: {}
+  web:
+    create: true
+    # -- Defaults to `<fullname>-web`.
+    name: ""
+    annotations: {}
 
 # -- Extra Kubernetes objects to deploy with the release, each one rendered as a template (so
 # `{{ .Release.Namespace }}` and `{{ include "retycfs-csi.fullname" . }}` work). Use it for anything
@@ -407,6 +412,146 @@ enroller:
   tolerations: []
   affinity: {}
   priorityClassName: ""
+
+# Web interface: an administration UI served by the driver binary (`--mode=web`) to list the volumes
+# (storage used, PVC, PV), manage the members of their storage spaces, delete the storage spaces no
+# volume uses any more, and see the snapshots and the identities. Off by default.
+#
+# WARNING: the interface has NO authentication, and what it does (members, deletions) is done with
+# the identities' keys. Keep it off the Internet: expose it through an authenticating proxy
+# (oauth2-proxy, the Gateway's own authentication) and/or restrict it with a NetworkPolicy
+# (`extraObjects`). Reaching it is then the cluster administrator's business. See doc/configuration.md.
+web:
+  # -- Deploy the web interface (Deployment, Service, ServiceAccount and a read-only RBAC).
+  enabled: false
+  # -- Number of pods. The interface keeps no state.
+  replicas: 1
+  # -- Port of the Service (the container listens on 8080).
+  port: 80
+  service:
+    # -- Annotations of the Service.
+    annotations: {}
+  # -- Host names the interface answers on, besides those of web.ingress.hosts,
+  # web.httpRoute.hostnames and web.listenerSet.listeners, and localhost, 127.0.0.1 and ::1 (a
+  # port-forward). "*.example.com" for its subdomains, "*" for any host. Any other Host header is
+  # refused: a page that rebinds its own name to the interface's address (DNS rebinding) cannot
+  # call it. Needed when the Ingress or the Gateway routes every host name to the interface.
+  allowedHosts: []
+  # -- Extra /etc/hosts entries of the web pods.
+  hostAliases: []
+  # -- Extra arguments for the web container.
+  extraArgs: []
+  # -- Extra environment variables for the web container, e.g. an egress proxy (the interface
+  # calls the Retyc API like the controller, and reads the same RETYC_* variables).
+  extraEnv: []
+  extraVolumes: []
+  extraVolumeMounts: []
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 256Mi
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+  # -- Security context of the web pods: non-root, no writable root filesystem.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+
+  # Exposure, three ways, each off by default. Use one of: an Ingress, or an HTTPRoute (alone, on a
+  # Gateway you reference, or on the ListenerSet below).
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts:
+      - host: retycfs.example.com
+        paths:
+          - path: /
+            pathType: Prefix
+    # tls:
+    #   - secretName: retycfs-web-tls
+    #     hosts: [retycfs.example.com]
+    tls: []
+
+  # Gateway API HTTPRoute (gateway.networking.k8s.io/v1).
+  httpRoute:
+    enabled: false
+    annotations: {}
+    labels: {}
+    # -- Free-form `parentRefs` (Gateway, or ListenerSet). Empty with `web.listenerSet.enabled`: the
+    # route attaches to the chart's ListenerSet (`listenerSectionName` picks one of its listeners).
+    parentRefs: []
+    # parentRefs:
+    #   - name: public-gateway
+    #     namespace: gateway-system
+    #     sectionName: https
+    # -- Listener (by name) of the chart's ListenerSet the route attaches to; empty: all of them.
+    listenerSectionName: ""
+    hostnames: []
+    # -- Matches of the rule (the backend is the web Service).
+    matches:
+      - path:
+          type: PathPrefix
+          value: /
+    # -- Filters of the rule, e.g. a RequestHeaderModifier or an ExtensionRef to an authentication
+    # policy.
+    filters: []
+
+  # NetworkPolicy of the web pods, on by default: the interface has no authentication, and whoever
+  # reaches it acts with every identity of the driver (with tenants: on every tenant's volumes).
+  networkPolicy:
+    # -- Render it. Needs a CNI that enforces NetworkPolicies (Calico, Cilium, k3s' own...).
+    enabled: true
+    # -- Sources allowed to reach the web pods, as NetworkPolicyPeers (namespaceSelector, podSelector,
+    # ipBlock): your Ingress controller or Gateway. Empty: no one, only `kubectl port-forward` (it does
+    # not go through the pod network). Required when web.ingress or web.httpRoute is on. If your CNI
+    # also filters kubelet's probes, add the nodes' CIDR as an ipBlock.
+    from: []
+    # from:
+    #   - namespaceSelector:
+    #       matchLabels:
+    #         kubernetes.io/metadata.name: ingress-nginx
+    #     podSelector:
+    #       matchLabels:
+    #         app.kubernetes.io/name: ingress-nginx
+
+  # Gateway API ListenerSet: extra listeners (hostname, port, TLS) attached to an existing Gateway,
+  # for the route above. Needs the Gateway to allow it (`allowedListeners`).
+  listenerSet:
+    enabled: false
+    # -- `gateway.networking.k8s.io/v1` (kind ListenerSet, standard since Gateway API v1.5) or
+    # `gateway.networking.x-k8s.io/v1alpha1` (kind XListenerSet, experimental channel).
+    apiVersion: gateway.networking.k8s.io/v1
+    annotations: {}
+    labels: {}
+    # -- The Gateway the listeners are added to. `namespace` defaults to the release namespace.
+    parentRef:
+      name: ""
+      namespace: ""
+    # listeners:
+    #   - name: https
+    #     hostname: retycfs.example.com
+    #     port: 443
+    #     protocol: HTTPS
+    #     tls:
+    #       mode: Terminate
+    #       certificateRefs:
+    #         - name: retycfs-web-tls
+    listeners: []
 
 # Mount pods: one per volume and node, in the release namespace, running `retyc fs mount`. Their
 # settings apply to the pods created from now on: a running pod keeps its own until its volume is

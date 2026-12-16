@@ -70,6 +70,11 @@ helm-lint:
 	done
 	helm template x $(CHART) --show-only templates/controller-deployment.yaml | grep -q 'type: Recreate'
 	! helm template x $(CHART) --set controller.replicas=3 --show-only templates/controller-deployment.yaml | grep -q 'strategy:'
+	! helm template x $(CHART) | grep -q 'component: web'
+	helm template x $(CHART) --set web.enabled=true --set web.ingress.enabled=true --set-json 'web.networkPolicy.from=[{"podSelector":{}}]' --show-only templates/web-deployment.yaml | grep -q -- '--web-allowed-hosts=localhost,127.0.0.1,::1,retycfs.example.com'
+	helm template x $(CHART) --set web.enabled=true --show-only templates/web-networkpolicy.yaml | grep -q 'ingress: \[\]'
+	! helm template x $(CHART) --set web.enabled=true --set web.ingress.enabled=true >/dev/null 2>&1
+	! helm template x $(CHART) --set web.enabled=true --set web.httpRoute.enabled=true --set 'web.httpRoute.parentRefs[0].name=gw' >/dev/null 2>&1
 
 ## Render the chart with default values to stdout.
 helm-template:

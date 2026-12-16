@@ -267,3 +267,46 @@ in step). Quantities as strings, whatever their YAML type.
 {{- end }}
 {{- $max | toJson }}
 {{- end }}
+
+{{- define "retycfs-csi.web.serviceAccountName" -}}
+{{- if .Values.serviceAccount.web.create }}
+{{- default (printf "%s-web" (include "retycfs-csi.fullname" .)) .Values.serviceAccount.web.name }}
+{{- else }}
+{{- required "serviceAccount.web.name is required when serviceAccount.web.create is false (the default ServiceAccount must not be used)" .Values.serviceAccount.web.name }}
+{{- end }}
+{{- end }}
+
+{{/*
+Kind of the ListenerSet: standard in gateway.networking.k8s.io/v1, XListenerSet in the experimental
+gateway.networking.x-k8s.io/v1alpha1.
+*/}}
+{{- define "retycfs-csi.web.listenerSetKind" -}}
+{{- if hasPrefix "gateway.networking.x-k8s.io/" .Values.web.listenerSet.apiVersion }}XListenerSet{{ else }}ListenerSet{{ end }}
+{{- end }}
+
+{{- define "retycfs-csi.web.listenerSetGroup" -}}
+{{- index (splitList "/" .Values.web.listenerSet.apiVersion) 0 }}
+{{- end }}
+
+{{/*
+--web-allowed-hosts: localhost (a port-forward), web.allowedHosts and the host names the interface
+is exposed on. Fails when an exposure routes every host name and web.allowedHosts says none.
+*/}}
+{{- define "retycfs-csi.web.allowedHosts" -}}
+{{- $w := .Values.web }}
+{{- $hosts := list "localhost" "127.0.0.1" "::1" }}
+{{- $exposed := list }}
+{{- if $w.ingress.enabled }}
+{{- range $w.ingress.hosts }}{{ if .host }}{{ $exposed = append $exposed .host }}{{ end }}{{ end }}
+{{- end }}
+{{- if $w.httpRoute.enabled }}
+{{- range $w.httpRoute.hostnames }}{{ $exposed = append $exposed . }}{{ end }}
+{{- end }}
+{{- if and $w.httpRoute.enabled $w.listenerSet.enabled }}
+{{- range $w.listenerSet.listeners }}{{ if .hostname }}{{ $exposed = append $exposed .hostname }}{{ end }}{{ end }}
+{{- end }}
+{{- if and (or $w.ingress.enabled $w.httpRoute.enabled) (not $exposed) (not $w.allowedHosts) }}
+{{- fail "web: the Ingress or the HTTPRoute gives no host name: set web.ingress.hosts[].host, web.httpRoute.hostnames or web.allowedHosts (\"*\" for any host)" }}
+{{- end }}
+{{- concat $hosts $w.allowedHosts $exposed | uniq | join "," }}
+{{- end }}

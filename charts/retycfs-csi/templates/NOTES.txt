@@ -80,6 +80,33 @@ every tenant's decrypted file and folder names. Set cache.highConfidentiality=tr
 
 Snapshots (EXPERIMENTAL): VolumeSnapshotClasses {{ range $i, $c := .Values.snapshots.volumeSnapshotClasses }}{{ if $i }}, {{ end }}{{ $c.name }}{{ else }}none{{ end }}.
 {{- end }}
+{{- if .Values.web.enabled }}
+
+Web interface: Service {{ include "retycfs-csi.fullname" . }}-web, port {{ .Values.web.port }}.
+{{- if .Values.web.ingress.enabled }}
+{{- range .Values.web.ingress.hosts }}
+  Ingress: http{{ if $.Values.web.ingress.tls }}s{{ end }}://{{ .host | default "<ingress address>" }}{{ (first .paths).path }}
+{{- end }}
+{{- end }}
+{{- if .Values.web.httpRoute.enabled }}
+{{- range .Values.web.httpRoute.hostnames }}
+  HTTPRoute: {{ . }}
+{{- end }}
+{{- end }}
+{{- if not (or .Values.web.ingress.enabled .Values.web.httpRoute.enabled) }}
+  Not exposed (web.ingress and web.httpRoute are off); from your workstation:
+    kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "retycfs-csi.fullname" . }}-web 8080:{{ .Values.web.port }}
+  then open http://localhost:8080
+{{- end }}
+
+WARNING: the web interface has NO authentication, and it lists volumes and changes their members and storage spaces with the
+identities' keys. Protect it: an authenticating proxy (oauth2-proxy, the Gateway's authentication).
+{{- if .Values.web.networkPolicy.enabled }}
+Its NetworkPolicy lets in {{ if .Values.web.networkPolicy.from }}only web.networkPolicy.from{{ else }}no one but kubectl port-forward{{ end }}, if the CNI enforces NetworkPolicies.
+{{- else }}
+web.networkPolicy is off: every pod of the cluster can reach it.
+{{- end }}
+{{- end }}
 
 RetycFS: https://retycfs.com
 Driver documentation: https://github.com/retyc/retycfs-k8s-csi
