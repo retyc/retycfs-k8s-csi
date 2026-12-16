@@ -95,6 +95,7 @@ From the host, on the server's address:
 | Privatebin | https://192.168.57.10 (self-signed) |
 | Jaeger     | http://192.168.57.10:8081           |
 | Prometheus | http://192.168.57.10:8082           |
+| RetycFS web interface (dev chart) | http://192.168.57.10:8083 |
 
 `make vm-helm` creates `retycfs-system` with the `privileged` Pod Security label and installs the chart with
 `identity.organizationID`. The enroller then requests the cluster's machine account; `vm-helm` returns once the pods are

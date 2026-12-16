@@ -12,7 +12,8 @@ write_files:
   - path: /etc/profile.d/k3s.sh
     content: "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml\n"
   # Traefik's entrypoints: web (the examples' ingresses, made the default one so that host-less
-  # ingresses stay on port 80), jaeger (the Jaeger UI) and prometheus (the Prometheus UI).
+  # ingresses stay on port 80), jaeger (the Jaeger UI), prometheus (the Prometheus UI) and retycfs
+  # (the driver's web interface, web.ingress of examples/helm-values/dev-vm-values.yaml).
   - path: /var/lib/rancher/k3s/server/manifests/traefik-config.yaml
     content: |
       apiVersion: helm.cattle.io/v1
@@ -36,6 +37,12 @@ write_files:
               expose:
                 default: true
               exposedPort: 8082
+              protocol: TCP
+            retycfs:
+              port: 8083
+              expose:
+                default: true
+              exposedPort: 8083
               protocol: TCP
   - path: /root/provision.sh
     permissions: "0755"
