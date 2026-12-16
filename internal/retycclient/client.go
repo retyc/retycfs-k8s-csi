@@ -233,6 +233,8 @@ type Space struct {
 	// StorageCapacity is the reserved capacity in bytes; nil when the storage space is bounded by the
 	// owner's plan instead (no reservation).
 	StorageCapacity *int64
+	// StorageUsed is the storage the space's files take, in bytes.
+	StorageUsed int64
 	// VersioningEnabled is nil when the API predates the setting (versioning on).
 	VersioningEnabled *bool
 	// Role is the identity's role in the storage space: RoleOwner for the spaces it created (or was
@@ -358,7 +360,11 @@ const (
 
 // Member is a member of a storage space (only the fields this driver needs).
 type Member struct {
-	Email string
+	// UserID identifies the member's account, for RemoveMember.
+	UserID string
+	Email  string
+	// Name is the account's full name, "" when it has none.
+	Name string
 	// Role is RoleOwner, admin, editor, contributor or viewer.
 	Role string
 }
@@ -378,7 +384,7 @@ func (c *Client) ListMembers(ctx context.Context, spaceID string) ([]Member, err
 		}
 		members = make([]Member, 0, len(users))
 		for _, u := range users {
-			members = append(members, Member{Email: u.UserEmail, Role: u.Role})
+			members = append(members, Member{UserID: u.UserID, Email: u.UserEmail, Name: u.UserFullName, Role: u.Role})
 		}
 
 		return nil
@@ -398,6 +404,21 @@ func (c *Client) AddMember(ctx context.Context, spaceID, email, role string) err
 
 	return c.call(ctx, "space user add", func(ctx context.Context, s *session) error {
 		return service.AddDataroomUser(ctx, s.cfg, s.api, spaceID, email, role, noPassphrase)
+	})
+}
+
+// RemoveMember removes the account userID (Member.UserID) from storage space spaceID, and rekeys the
+// space for the members left.
+func (c *Client) RemoveMember(ctx context.Context, spaceID, userID string) error {
+	if err := checkSpaceID("space user rm", spaceID); err != nil {
+		return err
+	}
+	if userID == "" || strings.ContainsAny(userID, "/?#%\\ \t\r\n") {
+		return &Error{Op: "space user rm", Message: fmt.Sprintf("invalid user ID %q", userID), Kind: KindNotFound}
+	}
+
+	return c.call(ctx, "space user rm", func(ctx context.Context, s *session) error {
+		return service.RemoveDataroomUser(ctx, s.cfg, s.api, spaceID, userID, noPassphrase)
 	})
 }
 

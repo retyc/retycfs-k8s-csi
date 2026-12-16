@@ -1,0 +1,33 @@
+{{- if and .Values.web.enabled .Values.web.networkPolicy.enabled }}
+{{- $np := .Values.web.networkPolicy }}
+{{- if and (or .Values.web.ingress.enabled .Values.web.httpRoute.enabled) (not $np.from) }}
+{{- fail "web.networkPolicy: the interface is exposed (web.ingress or web.httpRoute) but web.networkPolicy.from allows no one: add the pods of your Ingress controller or Gateway (a namespaceSelector and/or podSelector), or set web.networkPolicy.enabled=false" }}
+{{- end }}
+# The web interface has no authentication: only the sources of web.networkPolicy.from reach it (none:
+# only `kubectl port-forward`, which does not go through the pod network). Egress is left open: the
+# pods call the Kubernetes and Retyc APIs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "retycfs-csi.fullname" . }}-web
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retycfs-csi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "retycfs-csi.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: web
+  policyTypes: [Ingress]
+  {{- if $np.from }}
+  ingress:
+    - from:
+        {{- toYaml $np.from | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: http
+  {{- else }}
+  ingress: []
+  {{- end }}
+{{- end }}

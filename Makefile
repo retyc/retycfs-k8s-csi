@@ -70,6 +70,11 @@ helm-lint:
 	done
 	helm template x $(CHART) --show-only templates/controller-deployment.yaml | grep -q 'type: Recreate'
 	! helm template x $(CHART) --set controller.replicas=3 --show-only templates/controller-deployment.yaml | grep -q 'strategy:'
+	! helm template x $(CHART) | grep -q 'component: web'
+	helm template x $(CHART) --set web.enabled=true --set web.ingress.enabled=true --set-json 'web.networkPolicy.from=[{"podSelector":{}}]' --show-only templates/web-deployment.yaml | grep -q -- '--web-allowed-hosts=localhost,127.0.0.1,::1,retycfs.example.com'
+	helm template x $(CHART) --set web.enabled=true --show-only templates/web-networkpolicy.yaml | grep -q 'ingress: \[\]'
+	! helm template x $(CHART) --set web.enabled=true --set web.ingress.enabled=true >/dev/null 2>&1
+	! helm template x $(CHART) --set web.enabled=true --set web.httpRoute.enabled=true --set 'web.httpRoute.parentRefs[0].name=gw' >/dev/null 2>&1
 
 ## Render the chart with default values to stdout.
 helm-template:
@@ -158,6 +163,7 @@ endif
 ## Restart controller, node plugin and enroller so they pick up a freshly loaded :dev image
 ## (IfNotPresent + unchanged tag = no rollout on its own), and wait for them. Typical loop: make image-dev vm-load vm-restart
 vm-restart:
+	$(VM_SH) "if kubectl -n $(VM_NAMESPACE) get deploy/retycfs-csi-web >/dev/null 2>&1; then kubectl -n $(VM_NAMESPACE) rollout restart deploy/retycfs-csi-web; fi"
 	$(VM_SH) "kubectl -n $(VM_NAMESPACE) rollout restart deploy/retycfs-csi-controller deploy/retycfs-csi-enroller ds/retycfs-csi-node && kubectl -n $(VM_NAMESPACE) rollout status deploy/retycfs-csi-controller --timeout=180s && kubectl -n $(VM_NAMESPACE) rollout status deploy/retycfs-csi-enroller --timeout=180s && kubectl -n $(VM_NAMESPACE) rollout status ds/retycfs-csi-node --timeout=180s"
 
 ## Failure scenarios against the test cluster (test/e2e, doc/testing.md): each one creates its claims

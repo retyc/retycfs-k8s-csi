@@ -1,0 +1,69 @@
+{{- if and .Values.web.enabled .Values.rbac.create }}
+# Web interface: read only. The Secrets of the release namespace are the identities' keys (the
+# interface acts on Retyc with them); everything else is cluster-wide reads to show the volumes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "retycfs-csi.fullname" . }}-web
+  labels:
+    {{- include "retycfs-csi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["list"]
+  # A storage space created for a claim whose PV is not written yet is no orphan.
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["list"]
+  - apiGroups: ["csi.retycfs.com"]
+    resources: ["retycidentities"]
+    verbs: ["list"]
+  {{- if eq (include "retycfs-csi.snapshotsEnabled" .) "true" }}
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents"]
+    verbs: ["list"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "retycfs-csi.fullname" . }}-web
+  labels:
+    {{- include "retycfs-csi.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "retycfs-csi.web.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: ClusterRole
+  name: {{ include "retycfs-csi.fullname" . }}-web
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "retycfs-csi.fullname" . }}-web
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retycfs-csi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "retycfs-csi.fullname" . }}-web
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retycfs-csi.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "retycfs-csi.web.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: {{ include "retycfs-csi.fullname" . }}-web
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}

@@ -522,6 +522,117 @@ transfer: enable it again for the time of step 1.
 To keep using a storage space after recreating a `RetycIdentity`, a human administrator of that storage space adds the new machine
 to it, then a static PV adopts the storage space (see [Static PVs](#static-pvs)).
 
+## Web interface
+
+An optional administration UI, served by the driver binary (`--mode=web`, listening on `--web-listen`, default `:8080`).
+It shows every volume (capacity, storage used, PVC, PV, StorageClass, orphan or not), lets you add or remove the members of
+a volume's storage space, deletes the orphan storage spaces, lists the snapshots of every volume, takes one of a volume
+and deletes the orphan ones (with `snapshots.enabled`), and shows the identities: state, quota, machine (linked to the machines page of the Retyc web
+application, whose address the API gives) and, for an enrollment awaiting approval, its fingerprint, approval link and
+expiry. It is off by default:
+
+```yaml
+web:
+  enabled: true
+```
+
+The Service `<fullname>-web` (ClusterIP, `web.port`, 80 by default) and its NetworkPolicy (see below) are the only
+things created. To try it:
+`kubectl -n retycfs-system port-forward svc/retycfs-csi-web 8080:80`, then open `http://localhost:8080`.
+
+The web pods call the Retyc API like the controller, but `web.extraEnv` and `web.hostAliases` are their own: repeat there
+what `controller.extraEnv` and `controller.hostAliases` set (`RETYC_API_BASE_URL`, a proxy, private CAs...).
+
+**Orphans.** A storage space is an orphan, and can be deleted, when the identity owns it, no PersistentVolume of the
+driver uses it (its volume handle, case ignored), it is not being restored from a snapshot, and no PersistentVolumeClaim
+is about to get it (a space titled `pvc-<claim UID>` is created before its PV: the provisioner's default name, which a
+`--volume-name-prefix` in `controller.provisioner.extraArgs` would hide from the interface). A space shared with the identity by
+someone else is never deleted from here. A snapshot is an orphan when no VolumeSnapshotContent of the driver uses it, nor
+is cutting one of its storage space (unless that cut failed). A snapshot taken from the interface is one: no VolumeSnapshot uses it (its name
+cannot start with `snapshot-`, the CSI snapshotter's). All of it is checked again by the server at the deletion, which still cannot be
+atomic: a PV written between the check and the deletion loses its space, as with a deletion by hand.
+
+**Members.** Removing a member rekeys the storage space for the members left. If the rekey fails, the member is gone but
+the space keeps its old key: rekey it from the Retyc app. Adding one is two calls too, the member then the space's key
+for it. Both go through even if the browser leaves in between; if the second fails, the member is listed without the key:
+remove it and add it again.
+
+**There is no authentication.** Whoever reaches the interface changes members and deletes storage spaces with the
+identities' keys. Securing the access is the cluster administrator's job: put it behind an authenticating proxy
+(oauth2-proxy, the authentication of your Gateway or Ingress controller); the chart's NetworkPolicy (below) restricts
+who reaches the pods. Do not expose it to the Internet as is. Deletions only apply to storage spaces and snapshots
+nothing uses, and they require typing the identifier back.
+
+With tenant identities, this matters even inside the cluster: any pod that reaches the Service acts with every tenant's
+identity (it could add itself as a member of another tenant's volume). So the chart renders a NetworkPolicy by default
+(`web.networkPolicy.enabled`) that lets in only the sources of `web.networkPolicy.from`. Empty, the default, lets in no
+one: only `kubectl port-forward` works, since it does not go through the pod network. With `web.ingress` or
+`web.httpRoute` on, `from` is required (the chart refuses to render otherwise): give it your Ingress controller or Gateway
+pods. It needs a CNI that enforces NetworkPolicies: without one, any pod of the cluster reaches the Service, and `localhost`
+is always an allowed host. If yours also filters kubelet's probes, add the nodes' CIDR as an `ipBlock`.
+
+The web pods read every Secret of the driver's namespace (the tenants' identity Secrets have dynamic names): Helm's
+release Secrets and the Redis password included. Keep nothing else in that namespace.
+
+```yaml
+web:
+  networkPolicy:
+    from:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: ingress-nginx
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: ingress-nginx
+```
+
+The interface only answers on the host names it is exposed on (`web.ingress.hosts`, `web.httpRoute.hostnames`, the
+ListenerSet's listeners), `web.allowedHosts`, and `localhost` for a port-forward (`--web-allowed-hosts`): a malicious page
+cannot reach it by rebinding its own name to the interface's address. When the Ingress or the Gateway routes every host
+name, set `web.allowedHosts` (`"*"` turns the check off). The proxy must keep the `Host` header of the request. Mutating
+requests also need an `X-Retycfs-Web: 1` header and a same-origin `Origin`, and the API refuses cross-site fetches.
+
+### Exposure
+
+Each one is off by default; use one of them. Serve the interface at the root of its host name (path `/`): its pages call
+`/api/`.
+
+| Value | Renders |
+| --- | --- |
+| `web.ingress.enabled` | An `Ingress` (`networking.k8s.io/v1`): `className`, `annotations`, `hosts` (`host`, `paths[]` with `path` and `pathType`), `tls` |
+| `web.httpRoute.enabled` | An `HTTPRoute` (`gateway.networking.k8s.io/v1`) to the Service: `parentRefs`, `hostnames`, `matches`, `filters` (for instance an authentication `ExtensionRef`), `annotations` |
+| `web.listenerSet.enabled` | A `ListenerSet`: extra listeners (`name`, `hostname`, `port`, `protocol`, `tls`) added to the Gateway `parentRef` |
+
+With `web.listenerSet.enabled` and no `web.httpRoute.parentRefs`, the HTTPRoute attaches to the chart's ListenerSet
+(`web.httpRoute.listenerSectionName` picks one of its listeners). `ListenerSet` is standard from Gateway API v1.5
+(`web.listenerSet.apiVersion: gateway.networking.k8s.io/v1`); on an earlier version, set
+`gateway.networking.x-k8s.io/v1alpha1` to render an `XListenerSet` (experimental channel). The Gateway must accept
+listeners from the release namespace (`allowedListeners`).
+
+```yaml
+web:
+  enabled: true
+  listenerSet:
+    enabled: true
+    parentRef: {name: public-gateway, namespace: gateway-system}
+    listeners:
+      - {name: https, hostname: retycfs.example.com, port: 443, protocol: HTTPS,
+         tls: {mode: Terminate, certificateRefs: [{name: retycfs-web-tls}]}}
+  httpRoute:
+    enabled: true
+    hostnames: [retycfs.example.com]
+```
+
+### Permissions
+
+With `rbac.create`, the web service account gets read-only access: `get` and `list` on the Secrets of the release
+namespace (the identities' keys, but also every other Secret there, such as the Redis password: this is what makes the
+pod sensitive), and, cluster-wide, `list` on the PersistentVolumes, the PersistentVolumeClaims and the RetycIdentities,
+plus the VolumeSnapshotContents with snapshots enabled. It writes nothing in
+Kubernetes: the changes go to the Retyc API, as the identity that owns the storage space. The pod is non-root with a
+read-only root filesystem, and the interface sends no script, style or font from elsewhere (strict
+Content-Security-Policy).
+
 ## Uninstall
 
 `helm uninstall` removes the enroller, but every `RetycIdentity` carries the finalizer `csi.retycfs.com/identity` and

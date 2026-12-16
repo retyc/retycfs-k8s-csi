@@ -1,6 +1,6 @@
 // Command retycfs-k8s-csi is the entrypoint for the CSI Controller plugin (--mode=controller), the
-// CSI Node plugin (--mode=node) and the enroller of the machine accounts (--mode=enroller) of the
-// RetycFS CSI driver. See doc/architecture.md.
+// CSI Node plugin (--mode=node), the enroller of the machine accounts (--mode=enroller) and the
+// administration web interface (--mode=web) of the RetycFS CSI driver. See doc/architecture.md.
 package main
 
 import (
@@ -39,19 +39,20 @@ import (
 	"github.com/retyc/retycfs-k8s-csi/internal/identity"
 	"github.com/retyc/retycfs-k8s-csi/internal/mount"
 	"github.com/retyc/retycfs-k8s-csi/internal/mountpod"
+	"github.com/retyc/retycfs-k8s-csi/internal/web"
 )
 
 func main() {
 	var (
-		mode     = flag.String("mode", "", "plugin mode: controller | node | enroller")
+		mode     = flag.String("mode", "", "plugin mode: controller | node | enroller | web")
 		endpoint = flag.String("endpoint", "unix:///csi/csi.sock", "CSI gRPC endpoint")
 		nodeID   = flag.String("node-id", "",
 			"Kubernetes name of the node, reported by NodeGetInfo (node mode only, default: $NODE_ID, $NODE_NAME)")
 		mountConfig = flag.String("mount-config", "/etc/retycfs-csi/mount.json",
 			"JSON configuration of the mount pods: image, resources, drain timeout... (node mode only)")
 		namespace = flag.String("namespace", "",
-			"the driver's namespace, of the mount pods and of the identities' Secrets (node and enroller modes, "+
-				"default: $POD_NAMESPACE)")
+			"the driver's namespace, of the mount pods and of the identities' Secrets (node, enroller and web "+
+				"modes, default: $POD_NAMESPACE)")
 		httpEndpoint = flag.String("http-endpoint", ":9808",
 			"address for the /healthz (liveness), /readyz (readiness) and /metrics HTTP endpoints; empty disables them")
 		identityDir = flag.String("identity-dir", driver.DefaultIdentityDir,
@@ -64,7 +65,12 @@ func main() {
 			"enrollment requests awaiting approval that the enroller polls the Retyc API for at once, "+
 				"each one until it is answered or expires; the others wait (enroller mode only, at least 1)")
 		enableSnapshots = flag.Bool("enable-snapshots", false,
-			"experimental: snapshots of volumes, and volumes restored from one (controller mode only)")
+			"experimental: snapshots of volumes, and volumes restored from one (controller and web modes)")
+		webListen = flag.String("web-listen", ":8080",
+			"address of the web interface, with its /healthz and /readyz (web mode only)")
+		webAllowedHosts = flag.String("web-allowed-hosts", strings.Join(web.DefaultAllowedHosts, ","),
+			"comma-separated host names the web interface answers on, \"*.example.com\" for subdomains, \"*\" "+
+				"for any; the others are refused, against DNS rebinding (web mode only)")
 	)
 	klog.InitFlags(nil)
 	flag.Parse()
@@ -73,7 +79,8 @@ func main() {
 		mode: *mode, endpoint: *endpoint, nodeID: *nodeID,
 		mountConfig: *mountConfig, namespace: *namespace, httpEndpoint: *httpEndpoint,
 		identityDir: *identityDir, defaultOrg: *defaultOrg, clusterName: *clusterName,
-		maxEnrollments: *maxEnrollments, snapshots: *enableSnapshots,
+		maxEnrollments: *maxEnrollments, snapshots: *enableSnapshots, webListen: *webListen,
+		webAllowedHosts: splitList(*webAllowedHosts),
 	}
 	if err := run(opts); err != nil {
 		// Not klog.Fatal: it dumps the stacks of every goroutine, which buries a configuration error.
@@ -85,9 +92,22 @@ func main() {
 
 type options struct {
 	mode, endpoint, nodeID, mountConfig, namespace, httpEndpoint, identityDir string
-	defaultOrg, clusterName                                                   string
+	defaultOrg, clusterName, webListen                                        string
 	maxEnrollments                                                            int
 	snapshots                                                                 bool
+	webAllowedHosts                                                           []string
+}
+
+// splitList splits a comma-separated flag, without its blank items.
+func splitList(v string) []string {
+	var out []string
+	for item := range strings.SplitSeq(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+
+	return out
 }
 
 // defaultIdentity reads the default identity from dir and fails unless it is complete.
@@ -106,8 +126,11 @@ func defaultIdentity(dir string) (*identity.Credentials, error) {
 func run(o options) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if o.mode == "enroller" {
+	switch o.mode {
+	case "enroller":
 		return runEnroller(ctx, o)
+	case "web":
+		return runWeb(ctx, o)
 	}
 
 	server := grpc.NewServer(grpc.ChainUnaryInterceptor(recoverUnary))
@@ -154,7 +177,7 @@ func run(o options) error {
 		// /readyz depends on no mount pod: the node plugin serves even when a volume cannot mount.
 		csi.RegisterNodeServer(server, node)
 	default:
-		return fmt.Errorf("--mode must be \"controller\", \"node\" or \"enroller\", got %q", o.mode)
+		return fmt.Errorf("--mode must be \"controller\", \"node\", \"enroller\" or \"web\", got %q", o.mode)
 	}
 	csi.RegisterIdentityServer(server, &driver.IdentityServer{})
 
@@ -308,6 +331,32 @@ func runEnroller(ctx context.Context, o options) error {
 		o.clusterName)
 
 	return e.Run(ctx)
+}
+
+// runWeb serves the web interface on --web-listen until ctx is done. Several replicas may run: it
+// keeps no state.
+func runWeb(ctx context.Context, o options) error {
+	namespace, err := driverNamespace(o)
+	if err != nil {
+		return err
+	}
+	kube, dyn, err := inClusterClients()
+	if err != nil {
+		return err
+	}
+	retyc, err := newRetycClient()
+	if err != nil {
+		return err
+	}
+	s := &web.Server{
+		Kube: kube, Dynamic: dyn, Retyc: retyc, Namespace: namespace, IdentityDir: o.identityDir, Snapshots: o.snapshots,
+		AllowedHosts: o.webAllowedHosts,
+	}
+	if len(s.AllowedHosts) == 0 {
+		return errors.New("--web-allowed-hosts is empty: give the interface's host names, or \"*\" for any")
+	}
+
+	return s.Run(ctx, o.webListen)
 }
 
 // newRegistry returns the metrics every component serves: the Go runtime's, the process's and

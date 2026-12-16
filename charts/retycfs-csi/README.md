@@ -141,6 +141,27 @@ driver still refuses an invalid claim at provisioning or at mount).
 The generated password relies on Helm's `lookup`, which returns nothing outside `helm install`/`upgrade`: each render
 would generate a new one, while the Redis StatefulSet keeps the former one.
 
+## Web interface
+
+`web.enabled: true` deploys an administration UI (volumes and their usage, members of the storage spaces, deletion of the
+unused ones, snapshots, identities) with a ClusterIP Service and a NetworkPolicy that lets in only `web.networkPolicy.from` (no one by default but
+`kubectl port-forward`). **It has no authentication**: put it behind an authenticating proxy. Exposure: `web.ingress`, `web.httpRoute`, `web.listenerSet`, all off by default. Details:
+[Web interface](https://github.com/retyc/retycfs-k8s-csi/blob/master/doc/configuration.md#web-interface).
+
+| Value | Default | Description |
+| --- | --- | --- |
+| `web.enabled` | `false` | Deploy the web interface (`--mode=web`), its Service, service account (`serviceAccount.web`) and read-only RBAC |
+| `web.replicas` / `web.port` | `1` / `80` | Pods (stateless) / port of the Service (the container listens on 8080) |
+| `web.allowedHosts` | `[]` | Host names the interface answers on besides its Ingress / HTTPRoute / ListenerSet host names and `localhost` (DNS rebinding guard); `"*.example.com"`, `"*"` for any. Needed when the exposure gives no host name |
+| `web.resources`, `web.nodeSelector`, `web.tolerations`, `web.affinity`, `web.priorityClassName`, `web.podAnnotations`, `web.podLabels`, `web.podSecurityContext`, `web.securityContext`, `web.extraArgs`, `web.extraEnv`, `web.extraVolumes`, `web.extraVolumeMounts`, `web.hostAliases` | see values | As for the other components. Non-root, read-only root filesystem. `extraEnv` and `hostAliases` are not shared with the controller: repeat `RETYC_API_BASE_URL` and the like |
+| `web.networkPolicy.enabled` | `true` | A NetworkPolicy letting only `web.networkPolicy.from` reach the web pods (the interface has no authentication) |
+| `web.networkPolicy.from` | `[]` | NetworkPolicyPeers allowed in: your Ingress controller or Gateway. Empty: no one but `kubectl port-forward`. Required with `web.ingress` or `web.httpRoute` |
+| `web.ingress.enabled` | `false` | An Ingress: `className`, `annotations`, `hosts[].host`, `hosts[].paths[].path` / `pathType`, `tls` |
+| `web.httpRoute.enabled` | `false` | An HTTPRoute (`gateway.networking.k8s.io/v1`): `parentRefs`, `hostnames`, `matches`, `filters`, `annotations`, `labels`. Without `parentRefs`, attaches to the chart's ListenerSet |
+| `web.httpRoute.listenerSectionName` | `""` | Listener of the chart's ListenerSet the route attaches to; empty: all |
+| `web.listenerSet.enabled` | `false` | A ListenerSet adding listeners to the Gateway `parentRef` (`name`, `namespace`); `listeners[]`: `name`, `hostname`, `port`, `protocol`, `tls`, `allowedRoutes` |
+| `web.listenerSet.apiVersion` | `gateway.networking.k8s.io/v1` | `ListenerSet`; `gateway.networking.x-k8s.io/v1alpha1` renders an `XListenerSet` |
+
 ## Per-tenant identities
 
 A StorageClass entry with `tenant: true` resolves the Secret `retycfs-identity-<claim namespace>` of the release

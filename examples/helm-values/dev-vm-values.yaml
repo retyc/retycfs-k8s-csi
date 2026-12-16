@@ -70,3 +70,35 @@ redis:
       enabled: true
       # The subchart's default is 30s; Prometheus scrapes everything else every 15s.
       interval: 15s
+
+# The web interface (--mode=web), on Traefik's retycfs entrypoint: http://192.168.57.10:8083
+# (vm/cloud-init-server.yaml). It calls the dev API like the controller. The NetworkPolicy lets in
+# k3s' Traefik only.
+web:
+  enabled: true
+  extraEnv:
+    - name: RETYC_API_BASE_URL
+      value: 'https://api.triplesfer.traefik.me'
+    - name: RETYC_INSECURE
+      value: 'true'
+  hostAliases:
+    - ip: '192.168.57.1'
+      hostnames: ['api.triplesfer.traefik.me', 'auth.triplesfer.traefik.me']
+  allowedHosts: ['192.168.57.10']
+  ingress:
+    enabled: true
+    annotations:
+      traefik.ingress.kubernetes.io/router.entrypoints: retycfs
+    hosts:
+      - host: ''
+        paths:
+          - path: /
+            pathType: Prefix
+  networkPolicy:
+    from:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: kube-system
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: traefik
