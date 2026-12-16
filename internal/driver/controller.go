@@ -289,11 +289,11 @@ func (s *ControllerServer) CreateVolume(
 	// There is no unique constraint on the backend: beginCreate rules out overlapping calls within
 	// this process only. Two controller processes running at once (a rolling update keeping the old
 	// pod beside the new one) can still both create a space for the same name.
-	existing, err := retyc.ListSpaces(ctx)
+	existing, err := liveSpaces(ctx, retyc)
 	if err != nil {
 		return nil, apiError(err, "listing storage spaces")
 	}
-	for _, dr := range existing.Items {
+	for _, dr := range existing {
 		if dr.Title == name {
 			// A restore: provisioned once the space comes from the snapshot and its copy is over.
 			if snapshotID != "" {
@@ -738,11 +738,11 @@ func (s *ControllerServer) ControllerExpandVolume(
 	// and `set` skipped when it already covers the request: a reservation made larger elsewhere (the
 	// web app, the CLI, a reused space) is reported as is rather than refused. A space missing
 	// from the listing falls through to `set`, which reports NotFound.
-	list, err := retyc.ListSpaces(ctx)
+	list, err := liveSpaces(ctx, retyc)
 	if err != nil {
 		return nil, apiError(err, "listing storage spaces")
 	}
-	for _, dr := range list.Items {
+	for _, dr := range list {
 		if dr.ID == id && dr.StorageCapacity != nil && *dr.StorageCapacity >= capacity {
 			klog.Infof("ControllerExpandVolume: storage space %q already reserves %d bytes", id, *dr.StorageCapacity)
 
@@ -799,6 +799,18 @@ func updateError(id string, err error) error {
 	}
 
 	return apiError(err, "updating storage space %q", id)
+}
+
+// liveSpaces lists the storage spaces visible to the identity, without the deleted ones: the API
+// deletes asynchronously, and keeps listing a deleted space, with status deleted, until it is purged.
+// Taken for alive, such a space would be reused by a CreateVolume retry of the same name.
+func liveSpaces(ctx context.Context, retyc *retycclient.Client) ([]retycclient.Space, error) {
+	list, err := retyc.ListSpaces(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return slices.DeleteFunc(list.Items, func(sp retycclient.Space) bool { return sp.Deleted() }), nil
 }
 
 // apiError maps a failure of the Retyc API to a CSI status, prefixed with what was being done, from the
@@ -861,11 +873,11 @@ func (s *ControllerServer) ValidateVolumeCapabilities(
 	if err != nil {
 		return nil, err
 	}
-	list, err := retyc.ListSpaces(ctx)
+	list, err := liveSpaces(ctx, retyc)
 	if err != nil {
 		return nil, apiError(err, "listing storage spaces")
 	}
-	if !slices.ContainsFunc(list.Items, func(dr retycclient.Space) bool { return dr.ID == id }) {
+	if !slices.ContainsFunc(list, func(dr retycclient.Space) bool { return dr.ID == id }) {
 		return nil, status.Errorf(codes.NotFound, "storage space %q not found", id)
 	}
 

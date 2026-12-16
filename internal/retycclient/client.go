@@ -247,7 +247,21 @@ type Space struct {
 	// SnapshotsCount is the number of snapshots the space holds: only GetSpace reports it, nil
 	// elsewhere and on an API that predates snapshots.
 	SnapshotsCount *int
+	// Status is SpaceActive, SpaceExpired or SpaceDeleted: a deletion is asynchronous, and a deleted
+	// space stays listed, with DeletedAt, until it is purged. Empty on an API that predates it.
+	Status    string
+	DeletedAt *time.Time
 }
+
+// Statuses of a storage space.
+const (
+	SpaceActive  = "active"
+	SpaceExpired = "expired"
+	SpaceDeleted = "deleted"
+)
+
+// Deleted reports whether the space is deleted, and only listed until it is purged.
+func (sp *Space) Deleted() bool { return sp.Status == SpaceDeleted || sp.DeletedAt != nil }
 
 // SpaceList is the result of ListSpaces.
 type SpaceList struct {

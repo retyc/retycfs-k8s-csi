@@ -311,6 +311,38 @@ func TestDeleteSpace(t *testing.T) {
 	if _, err := c.DeleteSpace(context.Background(), d.ID); !IsNotFound(err) {
 		t.Fatalf("second delete = %v, want not found", err)
 	}
+
+	// The deletion is asynchronous: the space stays listed, deleted, until it is purged.
+	list, err := c.ListSpaces(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 || list.Items[0].ID != d.ID || list.Items[0].Status != SpaceDeleted ||
+		list.Items[0].DeletedAt == nil || !list.Items[0].Deleted() {
+		t.Fatalf("listing after delete = %+v", list.Items)
+	}
+	srv.PurgeDeleted()
+	if list, err = c.ListSpaces(context.Background()); err != nil || len(list.Items) != 0 {
+		t.Fatalf("listing after purge = %+v, %v", list, err)
+	}
+}
+
+func TestSpaceDeleted(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		sp   Space
+		want bool
+	}{
+		{Space{Status: SpaceActive}, false},
+		{Space{Status: SpaceExpired}, false},
+		{Space{}, false},
+		{Space{Status: SpaceDeleted}, true},
+		{Space{DeletedAt: &now}, true}, // an API that reports the date only
+	} {
+		if got := tc.sp.Deleted(); got != tc.want {
+			t.Errorf("%+v.Deleted() = %v, want %v", tc.sp, got, tc.want)
+		}
+	}
 }
 
 func TestListSpaces(t *testing.T) {

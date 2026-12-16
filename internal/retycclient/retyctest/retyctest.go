@@ -155,7 +155,11 @@ type Server struct {
 	tokenCalls map[string]int
 	tokenSeq   int
 	spaces     map[string]*space
-	spaceSeq   int
+	// deleted are the storage spaces deleted but not purged yet: like the API, which deletes
+	// asynchronously, GET /dataroom still lists them, with status deleted; every other route
+	// answers 404 (see PurgeDeleted).
+	deleted  []*space
+	spaceSeq int
 	snapshots  map[string]*api.DataroomSnapshot
 	snapSeq    int
 	// snapshotSize is the size of the snapshots taken; restoreStatus the status of the spaces
@@ -173,6 +177,9 @@ type Server struct {
 	enrollSeq   int
 	enrollments map[string]api.EnrollmentRequest
 }
+
+// spaceDeleted is the status of a storage space deleted but not purged yet.
+const spaceDeleted = "deleted"
 
 // New starts a fake, closed at the end of t.
 func New(t testing.TB) *Server {
@@ -429,7 +436,7 @@ func (s *Server) ResetLog() {
 
 // AddSpace adds a storage space owned by clientID, as if it had created it, and returns it.
 // d.ID is generated when empty; its session keys are always generated, encrypted for the owner's
-// active key.
+// active key. A d with status deleted is a storage space deleted but not purged yet.
 func (s *Server) AddSpace(t testing.TB, clientID string, d api.Dataroom) api.Dataroom {
 	t.Helper()
 	s.mu.Lock()
@@ -457,6 +464,14 @@ func (s *Server) AddSpace(t testing.TB, clientID string, d api.Dataroom) api.Dat
 	}
 	if d.Role == "" {
 		d.Role = "owner"
+	}
+	if d.Status == spaceDeleted {
+		if d.DeletedAt == nil {
+			d.DeletedAt = new(time.Now().UTC())
+		}
+		s.deleted = append(s.deleted, &space{d: d, owner: clientID})
+
+		return d
 	}
 	s.spaces[d.ID] = &space{d: d, owner: clientID}
 
@@ -490,6 +505,13 @@ func (s *Server) Space(id string) (d api.Dataroom, members []Member, rekeys []st
 	}
 
 	return sp.d, slices.Clone(sp.members), slices.Clone(sp.rekeys), true
+}
+
+// PurgeDeleted purges the storage spaces deleted: GET /dataroom stops listing them.
+func (s *Server) PurgeDeleted() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deleted = nil
 }
 
 // SetSnapshotSize sets the size of the snapshots taken from now on.
@@ -778,6 +800,11 @@ func (s *Server) listSpaces(w http.ResponseWriter, r *http.Request) {
 			items = append(items, sp.d)
 		}
 	}
+	for _, sp := range s.deleted {
+		if sp.owner == m.clientID {
+			items = append(items, sp.d)
+		}
+	}
 	s.mu.Unlock()
 	slices.SortFunc(items, func(a, b api.Dataroom) int { return strings.Compare(a.ID, b.ID) })
 	writeJSON(w, http.StatusOK, api.DataroomPage{Items: items, Total: len(items), Page: 1, Pages: 1})
@@ -902,6 +929,9 @@ func (s *Server) deleteSpace(w http.ResponseWriter, r *http.Request) {
 			delete(s.snapshots, snap.ID)
 		}
 		delete(s.spaces, sp.d.ID)
+		sp.d.Status = spaceDeleted
+		sp.d.DeletedAt = new(time.Now().UTC())
+		s.deleted = append(s.deleted, sp)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
