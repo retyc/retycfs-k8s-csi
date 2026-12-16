@@ -449,8 +449,8 @@ func TestListMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The owner, the identity, comes with the members it added.
-	if len(members) != 2 || members[0] != (Member{Email: id.ClientID, Role: RoleOwner}) ||
-		members[1] != (Member{Email: "alice@acme.fr", Role: "admin"}) {
+	if len(members) != 2 || members[0] != (Member{UserID: id.MachineID, Email: id.ClientID, Role: RoleOwner}) ||
+		members[1] != (Member{UserID: "user-alice@acme.fr", Email: "alice@acme.fr", Role: "admin"}) {
 		t.Fatalf("members = %+v", members)
 	}
 	if r := srv.APIRequests(); len(r) != 1 || r[0].Route != retyctest.RouteListMembers ||
@@ -464,6 +464,60 @@ func TestListMembers(t *testing.T) {
 	srv.Fail(retyctest.RouteListMembers, retyctest.Response{Status: 503, Detail: "unavailable"})
 	if _, err := c.ListMembers(ctx, res.ID); err == nil || IsNotFound(err) {
 		t.Fatalf("error = %v, want an error other than not found", err)
+	}
+}
+
+func TestRemoveMember(t *testing.T) {
+	srv, id, c := fixture(t)
+	ctx := context.Background()
+	res, err := c.CreateSpace(ctx, "pvc-1", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, email := range []string{"alice@acme.fr", "bob@acme.fr"} {
+		if err := c.AddMember(ctx, res.ID, email, RoleViewer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv.ResetLog()
+	if err := c.RemoveMember(ctx, res.ID, "user-alice@acme.fr"); err != nil {
+		t.Fatal(err)
+	}
+	_, members, rekeys, _ := srv.Space(res.ID)
+	if len(members) != 1 || members[0].Email != "bob@acme.fr" {
+		t.Fatalf("members = %+v", members)
+	}
+	// The space is rekeyed for the members left: bob and the machine, not alice.
+	last := rekeys[len(rekeys)-1]
+	if _, err := crypto.DecryptToString(last, members[0].Key); err != nil {
+		t.Errorf("the rekey does not open with the member's key: %v", err)
+	}
+	if _, err := crypto.DecryptToString(last, id.Age); err != nil {
+		t.Errorf("the rekey does not open with the machine's key: %v", err)
+	}
+	var removed bool
+	for _, r := range srv.APIRequests() {
+		path := "/dataroom/" + res.ID + "/user/user-alice@acme.fr"
+		removed = removed || (r.Route == retyctest.RouteRemoveMember && r.Path == path)
+	}
+	if !removed {
+		t.Fatalf("requests = %v", routes(srv))
+	}
+
+	if err := c.RemoveMember(ctx, res.ID, "user-nobody@acme.fr"); !IsNotFound(err) {
+		t.Fatalf("unknown member = %v, want not found", err)
+	}
+	srv.ResetLog()
+	for _, uid := range []string{"", "a/b", "a?b"} {
+		if err := c.RemoveMember(ctx, res.ID, uid); !IsNotFound(err) {
+			t.Errorf("user ID %q = %v, want not found", uid, err)
+		}
+	}
+	if err := c.RemoveMember(ctx, "dr/x", "user-bob@acme.fr"); !IsNotFound(err) {
+		t.Errorf("space ID = %v, want not found", err)
+	}
+	if r := srv.APIRequests(); len(r) != 0 {
+		t.Fatalf("invalid IDs sent requests: %v", routes(srv))
 	}
 }
 

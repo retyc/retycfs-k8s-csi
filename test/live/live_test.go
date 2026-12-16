@@ -130,6 +130,23 @@ func TestLive(t *testing.T) {
 		if err := c.AddMember(ctx, created.ID, member, retycclient.RoleViewer); err != nil {
 			t.Fatalf("add member %s: %v", member, err)
 		}
+		members, err := c.ListMembers(ctx, created.ID)
+		if err != nil {
+			t.Fatalf("list members: %v", err)
+		}
+		i := slices.IndexFunc(members, func(m retycclient.Member) bool { return m.Email == member })
+		if i < 0 || members[i].UserID == "" || members[i].Role != retycclient.RoleViewer {
+			t.Fatalf("member %s not listed as a viewer with a user ID: %+v", member, members)
+		}
+		if err := c.RemoveMember(ctx, created.ID, members[i].UserID); err != nil {
+			t.Fatalf("remove member %s: %v", member, err)
+		}
+		if members, err = c.ListMembers(ctx, created.ID); err != nil {
+			t.Fatalf("list members after removal: %v", err)
+		}
+		if slices.ContainsFunc(members, func(m retycclient.Member) bool { return m.Email == member }) {
+			t.Fatalf("member %s still listed after removal: %+v", member, members)
+		}
 	}
 
 	if _, err := c.DeleteSpace(ctx, created.ID); err != nil {
@@ -139,11 +156,9 @@ func TestLive(t *testing.T) {
 	if _, err := c.DeleteSpace(ctx, created.ID); !retycclient.IsSpaceGone(err) {
 		t.Fatalf("second delete: want the API's DATAROOM_NOT_FOUND, got %v", err)
 	}
-	// The listing may show a deleted space for a few seconds.
-	for deadline := time.Now().Add(30 * time.Second); find() != nil; time.Sleep(2 * time.Second) {
-		if time.Now().After(deadline) {
-			t.Fatal("space still listed 30 s after delete")
-		}
+	// The deletion is asynchronous: the space stays listed, deleted, until the API purges it.
+	if sp = find(); sp != nil && !sp.Deleted() {
+		t.Fatalf("space listed after delete, but not deleted: status %q", sp.Status)
 	}
 	if err := c.UpdateSpace(ctx, created.ID, &larger, nil); !retycclient.IsNotFound(err) {
 		t.Fatalf("update a deleted space: want not_found, got %v", err)

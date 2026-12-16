@@ -53,6 +53,7 @@ const (
 	RouteDeleteSpace    = "DELETE /dataroom/{id}"
 	RouteListMembers    = "GET /dataroom/{id}/users"
 	RouteAddMember      = "POST /dataroom/{id}/users"
+	RouteRemoveMember   = "DELETE /dataroom/{id}/user/{uid}"
 	RouteRekey          = "PUT /dataroom/{id}/users/rekey"
 	RouteEnrollCreate   = "POST /machine/enrollments"
 	RouteEnrollGet      = "GET /machine/enrollments/{id}"
@@ -63,7 +64,12 @@ const (
 	RouteListSnapshots  = "GET /dataroom/{id}/snapshots"
 	RouteGetSnapshot    = "GET /dataroom/snapshot/{sid}"
 	RouteDeleteSnapshot = "DELETE /dataroom/snapshot/{sid}"
+	// RoutePublicConfig is the public login configuration, with the web application's URL.
+	RoutePublicConfig = "GET /login/config/public"
 )
+
+// WebURL is the web application the fake announces.
+const WebURL = "https://app.retyc.example/"
 
 // OrganizationID is the organization of every identity of the fake.
 const OrganizationID = "11111111-1111-4111-8111-111111111111"
@@ -158,10 +164,10 @@ type Server struct {
 	// deleted are the storage spaces deleted but not purged yet: like the API, which deletes
 	// asynchronously, GET /dataroom still lists them, with status deleted; every other route
 	// answers 404 (see PurgeDeleted).
-	deleted  []*space
-	spaceSeq int
-	snapshots  map[string]*api.DataroomSnapshot
-	snapSeq    int
+	deleted   []*space
+	spaceSeq  int
+	snapshots map[string]*api.DataroomSnapshot
+	snapSeq   int
 	// snapshotSize is the size of the snapshots taken; restoreStatus the status of the spaces
 	// restored (see SetSnapshotSize, SetRestoreStatus).
 	snapshotSize  int64
@@ -204,11 +210,13 @@ func New(t testing.TB) *Server {
 		RouteDeleteSpace:    s.deleteSpace,
 		RouteListMembers:    s.listMembers,
 		RouteAddMember:      s.addMember,
+		RouteRemoveMember:   s.removeMember,
 		RouteRekey:          s.rekey,
 		RouteEnrollCreate:   s.enrollCreate,
 		RouteEnrollGet:      s.enrollGet,
 		RouteCreateSnapshot: s.createSnapshot,
 		RouteListSnapshots:  s.listSnapshots,
+		RoutePublicConfig:   s.publicConfig,
 	} {
 		mux.Handle(route, s.wrap(route, h))
 	}
@@ -754,6 +762,12 @@ func (s *Server) activeKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, api.UserKey{ID: "key-" + m.clientID, UserID: m.machineID, PublicKey: key})
 }
 
+func (s *Server) publicConfig(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"issuer": s.URL(), "client_id": "retyc-cli", "scopes": []string{"openid"}, "web_url": WebURL,
+	})
+}
+
 func (s *Server) quota(w http.ResponseWriter, r *http.Request) {
 	m := s.caller(w, r)
 	if m == nil {
@@ -795,14 +809,20 @@ func (s *Server) listSpaces(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	items := []api.Dataroom{}
+	// Like the API, the listing leaves out the restore status: only GET /dataroom/{id} reports it.
+	listed := func(d api.Dataroom) api.Dataroom {
+		d.RestoreStatus = nil
+
+		return d
+	}
 	for _, sp := range s.spaces {
 		if sp.owner == m.clientID {
-			items = append(items, sp.d)
+			items = append(items, listed(sp.d))
 		}
 	}
 	for _, sp := range s.deleted {
 		if sp.owner == m.clientID {
-			items = append(items, sp.d)
+			items = append(items, listed(sp.d))
 		}
 	}
 	s.mu.Unlock()
@@ -996,6 +1016,29 @@ func (s *Server) addMember(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, api.DataroomUser{
 		UserID: "user-" + body.Email, UserEmail: body.Email, Role: body.Role, PublicKey: pub, CurrentPublicKey: &pub,
 	})
+}
+
+// removeMember removes a member by its user ID ("user-" + its email, as listMembers answers); the
+// owner cannot be removed.
+func (s *Server) removeMember(w http.ResponseWriter, r *http.Request) {
+	m := s.caller(w, r)
+	if m == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sp := s.spaceOfLocked(w, r, m)
+	if sp == nil {
+		return
+	}
+	i := slices.IndexFunc(sp.members, func(mb Member) bool { return "user-"+mb.Email == r.PathValue("uid") })
+	if i < 0 {
+		writeError(w, Response{Status: http.StatusNotFound, Detail: "User not found"})
+
+		return
+	}
+	sp.members = slices.Delete(sp.members, i, i+1)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) rekey(w http.ResponseWriter, r *http.Request) {
