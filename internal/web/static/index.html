@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RetycFS CSI</title>
+  <link rel="icon" href="logo.png" type="image/png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="logo-link" href="/" aria-label="RetycFS CSI: home"><img class="logo" src="logo.png" alt="Retyc"></a>
+    <nav class="tabs" id="tabs">
+      <a href="#/volumes" data-view="volumes">Volumes</a>
+      <a href="#/snapshots" data-view="snapshots" id="tab-snapshots" hidden>Snapshots</a>
+      <a href="#/identities" data-view="identities">Identities</a>
+    </nav>
+    <button type="button" class="btn ghost" id="refresh">Refresh</button>
+  </header>
+  <main id="main"></main>
+  <footer class="footer">
+    <span>RetycFS CSI <span class="mono" id="version"></span></span>
+    <span class="footer-sep" aria-hidden="true">&middot;</span>
+    <span class="mono" id="driver-name"></span>
+  </footer>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <dialog id="confirm-dialog">
+    <form method="dialog" id="confirm-form">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-text"></p>
+      <div id="confirm-typed" class="typed" hidden>
+        <label for="confirm-input" id="confirm-label"></label>
+        <input id="confirm-input" type="text" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="confirm-cancel">Cancel</button>
+        <button type="submit" class="btn danger" id="confirm-ok">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>
