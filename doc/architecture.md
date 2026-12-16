@@ -152,9 +152,10 @@ is remounted, and `retycfs_csi_mount_pod_outdated` counts them.
 The only mutable parameter is `versioning` (`true` or `false`), from a VolumeAttributesClass (Kubernetes 1.34+). It is
 applied at creation (`mutable_parameters`) and whenever the claim's `volumeAttributesClassName` changes
 (`ControllerModifyVolume`, the update of the storage space's `versioning`). A class without `versioning` changes nothing;
-an unknown key is refused. With versioning, every `close` of a written file stores a version. **Turning it off is
-destructive**: the driver applies it without the confirmation `retyc` asks for, and the next completed upload of each
-file deletes its older versions.
+an unknown key is refused. Without it at creation, the driver sends no value and the API's default applies: a new
+storage space is versioned, a restored one takes the versioning of the snapshot's storage space. With versioning, every
+`close` of a written file stores a version. **Turning it off is destructive**: the driver applies it without the
+confirmation `retyc` asks for, and the next completed upload of each file deletes its older versions.
 
 ### Errors of the controller
 

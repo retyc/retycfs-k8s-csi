@@ -179,6 +179,8 @@ first identity's role. Run the pods of the two claims on different nodes, or giv
 
 The `versioning` parameter of a VolumeAttributesClass (`true` or `false`) sets the storage space's versioning, at creation
 and whenever the claim switches classes (`ControllerModifyVolume`). It is the only parameter: any other key is refused.
+A claim without a class, or with a class that leaves `versioning` out, gets a **versioned** storage space (the Retyc
+API's default); restored from a snapshot, it gets the versioning of the snapshot's storage space.
 
 ```yaml
 apiVersion: storage.k8s.io/v1
