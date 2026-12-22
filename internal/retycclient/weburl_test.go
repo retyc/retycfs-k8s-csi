@@ -34,7 +34,7 @@ func TestWebURL(t *testing.T) {
 		t.Error("WebURL after a 503 = nil error")
 	}
 
-	// A development build talks plain http.
+	// An insecure client talks plain http.
 	insecure := newClient(t, srv, func(o *Options) { o.Insecure = true })
 	srv.FailOnce(retyctest.RoutePublicConfig, retyctest.Response{Status: 200, Body: `{"web_url":"http://app.test/"}`})
 	if u, err := insecure.WebURL(context.Background()); err != nil || u != "http://app.test/" {

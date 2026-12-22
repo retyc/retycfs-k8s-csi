@@ -22,9 +22,10 @@ import (
 )
 
 // The variables of retyc-cli that the controller and the enroller honour, so that the extraEnv of
-// the chart keeps its meaning (RETYC_INSECURE: development builds only, see insecure_*.go).
+// the chart keeps its meaning.
 const (
 	envAPIBaseURL       = "RETYC_API_BASE_URL"
+	envInsecure         = "RETYC_INSECURE"
 	envRetryMaxWait     = "RETYC_API_RETRY_MAX_WAIT"
 	envRetryMaxAttempts = "RETYC_API_RETRY_MAX_ATTEMPTS"
 	defaultAPIBaseURL   = "https://api.retyc.com"
@@ -37,6 +38,17 @@ const (
 	maxRetryMaxWait  = 10 * time.Minute
 )
 
+// insecureFromEnv reports whether RETYC_INSECURE is true: the TLS checks of the Retyc API are skipped,
+// as retyc-cli does.
+func insecureFromEnv() bool {
+	v, _ := strconv.ParseBool(os.Getenv(envInsecure))
+	if v {
+		klog.Warning(envInsecure + ": TLS certificates of the Retyc API are not checked")
+	}
+
+	return v
+}
+
 // newRetycClient returns the client of the Retyc API configured from the environment.
 func newRetycClient() (*retycclient.Client, error) {
 	opts := retycclient.Options{
@@ -48,11 +60,10 @@ func newRetycClient() (*retycclient.Client, error) {
 	if v := os.Getenv(envAPIBaseURL); v != "" {
 		opts.BaseURL = v
 	}
-	// Only a development build with RETYC_INSECURE sends plain HTTP: refused here rather than at
-	// each call (ErrPlainHTTP).
+	// Plain HTTP is only sent with RETYC_INSECURE: refused here rather than at each call
+	// (ErrPlainHTTP).
 	if u, err := url.Parse(opts.BaseURL); err == nil && u.Scheme == "http" && !opts.Insecure {
-		return nil, fmt.Errorf("%s %q: plain http is only allowed by a development build with RETYC_INSECURE=true",
-			envAPIBaseURL, opts.BaseURL)
+		return nil, fmt.Errorf("%s %q: plain http is only allowed with %s=true", envAPIBaseURL, opts.BaseURL, envInsecure)
 	}
 	if v := os.Getenv(envRetryMaxWait); v != "" {
 		d, err := time.ParseDuration(v)
