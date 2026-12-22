@@ -28,7 +28,7 @@ type volumeJSON struct {
 	CreatedAt string `json:"createdAt"`
 	// Role is the identity's role in the space: owner for the spaces it created.
 	Role string `json:"role"`
-	// Status is the space's: active, expired, or deleted while the API purges it (asynchronous).
+	// Status is the space's: active or expired.
 	Status string `json:"status"`
 	// Provisioning says why a space without PV is not an orphan yet: being restored from a
 	// snapshot, or created for a claim whose PV is not written yet. "" otherwise.
@@ -150,10 +150,7 @@ func volumeOf(id string, sp *retycclient.Space, pvs []*corev1.PersistentVolume, 
 		Identity: id, SpaceID: sp.ID, Name: sp.Title, Used: sp.StorageUsed, CreatedAt: rfc3339(sp.CreatedAt),
 		Role: sp.Role, Status: sp.Status, Provisioning: provisioning(sp, pvs, claim),
 	}
-	if sp.Deleted() {
-		v.Status = retycclient.SpaceDeleted
-	}
-	v.Orphan = len(pvs) == 0 && v.Provisioning == "" && owned(sp) && !sp.Deleted()
+	v.Orphan = len(pvs) == 0 && v.Provisioning == "" && owned(sp)
 	if sp.StorageCapacity != nil {
 		v.Capacity = *sp.StorageCapacity
 	}
@@ -189,7 +186,7 @@ func owned(sp *retycclient.Space) bool { return sp.Role == "" || sp.Role == rety
 // provisioning says why sp, without PV, is about to get one: "" when it is not.
 func provisioning(sp *retycclient.Space, pvs []*corev1.PersistentVolume, claim string) string {
 	switch {
-	case len(pvs) > 0, sp.Deleted():
+	case len(pvs) > 0:
 		return ""
 	case sp.RestoreStatus == retycclient.RestoreRestoring:
 		return "being restored from a snapshot"

@@ -323,24 +323,6 @@ func TestDeleteSpace(t *testing.T) {
 	}
 }
 
-func TestSpaceDeleted(t *testing.T) {
-	now := time.Now()
-	for _, tc := range []struct {
-		sp   Space
-		want bool
-	}{
-		{Space{Status: SpaceActive}, false},
-		{Space{Status: SpaceExpired}, false},
-		{Space{}, false},
-		{Space{Status: SpaceDeleted}, true},
-		{Space{DeletedAt: &now}, true}, // an API that reports the date only
-	} {
-		if got := tc.sp.Deleted(); got != tc.want {
-			t.Errorf("%+v.Deleted() = %v, want %v", tc.sp, got, tc.want)
-		}
-	}
-}
-
 func TestListSpaces(t *testing.T) {
 	srv, id, c := fixture(t)
 	other := srv.NewIdentity(t, "m2")

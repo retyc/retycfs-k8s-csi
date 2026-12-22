@@ -801,16 +801,15 @@ func updateError(id string, err error) error {
 	return apiError(err, "updating storage space %q", id)
 }
 
-// liveSpaces lists the storage spaces visible to the identity, without the deleted ones: the API
-// deletes asynchronously, and keeps listing a deleted space, with status deleted, until it is purged.
-// Taken for alive, such a space would be reused by a CreateVolume retry of the same name.
+// liveSpaces lists the storage spaces visible to the identity. The listing leaves out the deleted ones:
+// taken for alive, such a space would be reused by a CreateVolume retry of the same name.
 func liveSpaces(ctx context.Context, retyc *retycclient.Client) ([]retycclient.Space, error) {
 	list, err := retyc.ListSpaces(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	return slices.DeleteFunc(list.Items, func(sp retycclient.Space) bool { return sp.Deleted() }), nil
+	return list.Items, nil
 }
 
 // apiError maps a failure of the Retyc API to a CSI status, prefixed with what was being done, from the

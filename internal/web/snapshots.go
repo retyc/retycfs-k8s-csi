@@ -203,9 +203,6 @@ func (s *Server) identitySnapshots(ctx context.Context, id *ident, contents cont
 	sem := make(chan struct{}, maxConcurrentSpaces)
 	for i := range list.Items {
 		sp := &list.Items[i]
-		if sp.Deleted() {
-			continue
-		}
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
