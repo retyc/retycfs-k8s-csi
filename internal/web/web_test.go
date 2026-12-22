@@ -365,8 +365,8 @@ func TestDeleteSpace(t *testing.T) {
 	if _, _, _, ok := v.srv.Space(orphan.ID); ok {
 		t.Fatal("the orphan space is still there")
 	}
-	// The API deletes asynchronously: listed, deleted, until purged; then gone.
-	wantStatus(t, v.do(t, http.MethodDelete, path("cluster", orphan.ID)+"?confirm="+orphan.ID, ""), http.StatusConflict)
+	// The API deletes asynchronously: the core library hides the space until it is purged.
+	wantStatus(t, v.do(t, http.MethodDelete, path("cluster", orphan.ID)+"?confirm="+orphan.ID, ""), http.StatusNotFound)
 	v.srv.PurgeDeleted()
 	wantStatus(t, v.do(t, http.MethodDelete, path("cluster", orphan.ID)+"?confirm="+orphan.ID, ""), http.StatusNotFound)
 }
@@ -614,7 +614,7 @@ func TestOrphanRules(t *testing.T) {
 	restoring := v.srv.AddSpace(t, "cluster-m", api.Dataroom{Title: "pvc-restored"})
 	v.srv.SetSpaceRestoreStatus(t, restoring.ID, api.RestoreStatusRestoring)
 	shared := v.srv.AddSpace(t, "cluster-m", api.Dataroom{Title: "shared", Role: "admin"})
-	// The API deletes asynchronously: listed until purged.
+	// The API deletes asynchronously, and the core library hides the space until it is purged.
 	deleting := v.srv.AddSpace(t, "cluster-m", api.Dataroom{Title: "pvc-gone", Status: "deleted"})
 	// A static PV whose handle was typed in another case.
 	upper := v.srv.AddSpace(t, "cluster-m", api.Dataroom{Title: "static"})
@@ -640,11 +640,11 @@ func TestOrphanRules(t *testing.T) {
 	if vol := got[shared.ID]; vol.Orphan || vol.Role != "admin" {
 		t.Errorf("shared = %+v", vol)
 	}
-	if vol := got[deleting.ID]; vol.Orphan || vol.Status != "deleted" || vol.Provisioning != "" {
+	if vol, ok := got[deleting.ID]; ok {
 		t.Errorf("deleting = %+v", vol)
 	}
 	wantStatus(t, v.do(t, http.MethodGet, "/api/identities/cluster/spaces/"+deleting.ID+"/members", ""),
-		http.StatusConflict)
+		http.StatusNotFound)
 	if vol := got[upper.ID]; vol.Orphan || vol.PV == nil || vol.PV.Name != "pv-static" {
 		t.Errorf("static = %+v", vol)
 	}
@@ -652,9 +652,10 @@ func TestOrphanRules(t *testing.T) {
 	del := func(id string) *httptest.ResponseRecorder {
 		return v.do(t, http.MethodDelete, "/api/identities/cluster/spaces/"+id+"?confirm="+id, "")
 	}
-	for _, id := range []string{provisioning.ID, restoring.ID, shared.ID, upper.ID, deleting.ID} {
+	for _, id := range []string{provisioning.ID, restoring.ID, shared.ID, upper.ID} {
 		wantStatus(t, del(id), http.StatusConflict)
 	}
+	wantStatus(t, del(deleting.ID), http.StatusNotFound)
 	// IDs are acted on as the identity's listing spells them.
 	wantStatus(t, del(strings.ToUpper(orphan.ID)), http.StatusNotFound)
 	wantStatus(t, del("dr-unknown"), http.StatusNotFound)
@@ -760,7 +761,7 @@ func TestCreateSnapshotAndListAll(t *testing.T) {
 		wantStatus(t, v.do(t, http.MethodPost, create, body), status)
 	}
 	wantStatus(t, v.do(t, http.MethodPost, "/api/identities/cluster/spaces/"+gone.ID+"/snapshots", `{"name":"x"}`),
-		http.StatusConflict)
+		http.StatusNotFound)
 	// Guarded like every mutation.
 	req := httptest.NewRequest(http.MethodPost, create, strings.NewReader(`{"name":"csrf"}`))
 	req.Header.Set("Content-Type", "application/json")

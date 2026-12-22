@@ -312,14 +312,10 @@ func TestDeleteSpace(t *testing.T) {
 		t.Fatalf("second delete = %v, want not found", err)
 	}
 
-	// The deletion is asynchronous: the space stays listed, deleted, until it is purged.
+	// The deletion is asynchronous: the API lists the space until it is purged, the core library hides it.
 	list, err := c.ListSpaces(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(list.Items) != 1 || list.Items[0].ID != d.ID || list.Items[0].Status != SpaceDeleted ||
-		list.Items[0].DeletedAt == nil || !list.Items[0].Deleted() {
-		t.Fatalf("listing after delete = %+v", list.Items)
+	if err != nil || len(list.Items) != 0 {
+		t.Fatalf("listing after delete = %+v, %v", list, err)
 	}
 	srv.PurgeDeleted()
 	if list, err = c.ListSpaces(context.Background()); err != nil || len(list.Items) != 0 {

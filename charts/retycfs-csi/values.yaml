@@ -550,7 +550,7 @@ web:
 mount:
   image:
     repository: ghcr.io/retyc/retyc-cli
-    tag: v1.7.2
+    tag: v1.7.3
     pullPolicy: IfNotPresent
   # -- Pull secrets of the retyc-cli image, in the release namespace.
   imagePullSecrets: []
