@@ -16,7 +16,7 @@ const webURLBodyMax = 1 << 20
 // WebURL returns the web application of the Retyc instance, e.g. https://app.retyc.com/: the
 // web_url of its public login configuration (GET /login/config/public, no identity needed), which
 // the core library does not decode. It ends with a slash. Only an https URL is accepted, an http
-// one too when c is Insecure (development builds).
+// one too when c is Insecure.
 func (c *Client) WebURL(ctx context.Context) (string, error) {
 	if c.opts.Timeout > 0 {
 		var cancel context.CancelFunc

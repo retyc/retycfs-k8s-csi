@@ -296,8 +296,8 @@ func TestCreateVolume_ReusesAnExistingSpace(t *testing.T) {
 	}
 }
 
-// A deleted storage space stays listed, with status deleted, until the API purges it: the controller
-// takes it for gone.
+// The API lists a deleted storage space, with status deleted, until it purges it: the core library
+// hides it, and the controller takes it for gone.
 func TestController_DeletedSpaceIsGone(t *testing.T) {
 	deleted := api.Dataroom{ID: "dr-1", Title: "pvc-1", StorageCapacity: ptr(int64(30 << 30)), Status: "deleted"}
 

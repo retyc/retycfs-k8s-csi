@@ -693,8 +693,8 @@ denied, expired or deleted. With more identities to approve at the same time, ra
 `enroller.extraArgs: ["--max-enrollments=20"]`.
 
 The enroller refuses to start when `identity.organizationID` (`--default-organization-id`) is not a UUID. The controller
-and the enroller refuse to start when `RETYC_API_BASE_URL` is an `http://` URL (outside a development build with
-`RETYC_INSECURE`).
+and the enroller refuse to start when `RETYC_API_BASE_URL` is an `http://` URL (unless
+`RETYC_INSECURE` is `true`).
 
 ### Mount pods
 
@@ -837,8 +837,8 @@ Written by the chart from the `mount.*` and `cache.*` values. Unknown keys fail 
 | `RETYC_CACHE_REDIS_URL`      | node      | from the Redis Secret, copied into the mount pods' Secrets |
 
 The controller and the enroller read `RETYC_API_BASE_URL`, `RETYC_API_RETRY_MAX_WAIT` and `RETYC_API_RETRY_MAX_ATTEMPTS` from
-their environment (`controller.extraEnv`, `enroller.extraEnv`) for their calls to the Retyc API. `RETYC_INSECURE` is honoured
-only by a development build (`make image-dev`, `-tags dev`). Every mount pod
+their environment (`controller.extraEnv`, `enroller.extraEnv`) for their calls to the Retyc API. They read
+`RETYC_INSECURE` too: `true` skips the TLS checks and allows an `http://` URL, for a test API only. Every mount pod
 projects the files of its own Secret (the cluster-wide identity, or a copy of the tenant's) and gets `RETYC_MACHINE_DIR`
 on them, `RETYC_CONFIG_DIR`, `RETYC_CACHE_REDIS_URL` with Redis, then `mount.extraEnv`.
 
@@ -907,12 +907,10 @@ pods' `/readyz`), e.g. with a NetworkPolicy in `extraObjects`.
 
 The driver links the `github.com/retyc/retyc-cli/core` library, pinned in `go.mod` (the `com.retyc.core.version` image
 label), and the same release must be `mount.image.tag` in the chart (`make helm-lint` checks it). The image holds no
-`retyc` binary. For the development build, which honours `RETYC_INSECURE` (`make image-dev`, see
-[testing.md](testing.md)):
+`retyc` binary.
 
 ```sh
 make image
-make image-dev
 ```
 
 The image is based on `debian:trixie-slim`, for the `mount` binary the bind mounts use, with CA certificates.

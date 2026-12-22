@@ -14,7 +14,7 @@ LDFLAGS      := -s -w -X $(MODULE)/internal/driver.DriverVersion=$(VERSION) \
 
 CHART        := charts/retycfs-csi
 
-.PHONY: build test vet lint vulncheck clean image image-dev helm-lint helm-template helm-package \
+.PHONY: build test vet lint vulncheck clean image helm-lint helm-template helm-package \
 	vm-stop vm-sync vm-load vm-helm vm-restart shell-server shell-agent e2e
 
 ## Build the driver binary (both controller and node modes)
@@ -42,17 +42,12 @@ clean:
 ## Build the container image (controller + node share one image, see main.go --mode), with OCI
 ## provenance labels from git. The driver links the retyc-cli core library (version pinned in go.mod,
 ## reported as the com.retyc.core.version label); the image holds no retyc binary. `VERSION=v1.0.0`
-## sets the image version, `GO_TAGS=dev` builds with `-tags dev`.
+## sets the image version.
 image:
 	docker build \
-	  --build-arg RETYC_CORE_VERSION=$(or $(CORE_VERSION),unknown) $(if $(GO_TAGS),--build-arg GOFLAGS_TAGS="-tags $(GO_TAGS)") \
+	  --build-arg RETYC_CORE_VERSION=$(or $(CORE_VERSION),unknown) \
 	  --build-arg VERSION=$(VERSION) --build-arg REVISION=$(REVISION) --build-arg CREATED=$(CREATED) \
 	  -t $(IMAGE) .
-
-## The image built with `-tags dev`, for the test VMs and the dev API (RETYC_INSECURE accepts the dev
-## API's certificate, see examples/helm-values/dev-vm-values.yaml).
-image-dev:
-	$(MAKE) image GO_TAGS=dev
 
 ## Lint the Helm chart (values schema included), check that its mount image is the core library's release, and
 ## render it with and without a cluster-wide identity.
@@ -93,7 +88,7 @@ helm-package:
 ## The cluster's settings: vm/.env, then vm/.env.local over it (not versioned); `make vm-helm
 ## CLUSTER_CHART=prod` overrides both for one run, the shell environment never does. Read line by
 ## line rather than included: make would expand a `$` of the credentials.
-##   CLUSTER_CHART  dev (this repo's chart, the image of make image-dev) or prod (the published chart)
+##   CLUSTER_CHART  dev (this repo's chart, the image of make image) or prod (the published chart)
 ##   CLUSTER_MODE   multi (server + agent, Redis cache) or single (server alone, memory cache)
 ##   RETYC_ORGANIZATION_ID  organization of the cluster-wide identity (empty: tenants only)
 VM_ENV_FILES := vm/.env $(wildcard vm/.env.local)
@@ -149,7 +144,7 @@ vm-load:
 ## multi mode, then VALUES if given (a file of your own, applied last). dev installs this repo's chart
 ## (its Redis subchart fetched first if missing), prod the latest published one. Without
 ## --reuse-values: what a scenario --set is dropped.
-## Typical loop: make image-dev vm-load vm-helm vm-restart
+## Typical loop: make image vm-load vm-helm vm-restart
 vm-helm:
 	$(VM_CHECK)
 	@ls $(CHART)/charts/redis-*.tgz >/dev/null 2>&1 || helm dependency build $(CHART)
@@ -161,7 +156,7 @@ endif
 	$(VM_SH) "helm upgrade --install retycfs-csi $(VM_SRC)/$(CHART) -n $(VM_NAMESPACE) $(VM_HELM_VALUES) --set identity.organizationID=$(RETYC_ORGANIZATION_ID) --wait --timeout 5m"
 
 ## Restart controller, node plugin and enroller so they pick up a freshly loaded :dev image
-## (IfNotPresent + unchanged tag = no rollout on its own), and wait for them. Typical loop: make image-dev vm-load vm-restart
+## (IfNotPresent + unchanged tag = no rollout on its own), and wait for them. Typical loop: make image vm-load vm-restart
 vm-restart:
 	$(VM_SH) "if kubectl -n $(VM_NAMESPACE) get deploy/retycfs-csi-web >/dev/null 2>&1; then kubectl -n $(VM_NAMESPACE) rollout restart deploy/retycfs-csi-web; fi"
 	$(VM_SH) "kubectl -n $(VM_NAMESPACE) rollout restart deploy/retycfs-csi-controller deploy/retycfs-csi-enroller ds/retycfs-csi-node && kubectl -n $(VM_NAMESPACE) rollout status deploy/retycfs-csi-controller --timeout=180s && kubectl -n $(VM_NAMESPACE) rollout status deploy/retycfs-csi-enroller --timeout=180s && kubectl -n $(VM_NAMESPACE) rollout status ds/retycfs-csi-node --timeout=180s"

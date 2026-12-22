@@ -29,7 +29,7 @@ can be expanded, and their versioning switched through a VolumeAttributesClass.
 - a Retyc organization (a trial starts from [retycfs.com](https://retycfs.com)), its UUID, and an administrator of it
   who approves the driver's machine account. The driver holds no token and no passphrase: it enrolls a
   [machine account](doc/configuration.md#identities).
-- for a custom `mount.image.tag`: the same retyc-cli release as the `retyc-cli/core` library the driver links (v1.7.2,
+- for a custom `mount.image.tag`: the same retyc-cli release as the `retyc-cli/core` library the driver links (v1.7.3,
   see `go.mod`; `make helm-lint` checks it). The chart's defaults already use it.
 
 ## How to deploy RetycFS CSI driver to your cluster
@@ -150,7 +150,7 @@ databases.
 $ make build test lint     # driver
 $ make helm-lint           # chart
 $ make image               # container image
-$ cd vm && tofu apply     # k3s in Incus VMs (vm/.env: dev/prod chart, multi/single node), then: make image-dev vm-load vm-helm
+$ cd vm && tofu apply     # k3s in Incus VMs (vm/.env: dev/prod chart, multi/single node), then: make image vm-load vm-helm
 ```
 
 ## License

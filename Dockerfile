@@ -3,8 +3,6 @@
 # image` computes it with `go list -m` and passes it, as a label cannot be read from a file. The
 # chart's mount.image must be the same release (make helm-lint checks it).
 ARG RETYC_CORE_VERSION=unknown
-# Extra build tags for the driver: `make image-dev` passes `-tags dev` (RETYC_INSECURE honoured).
-ARG GOFLAGS_TAGS=
 # Build provenance, set by `make image` (git describe / rev-parse / date -u); also reported by the
 # driver's GetPluginInfo through ldflags.
 ARG VERSION=dev
@@ -24,10 +22,9 @@ COPY . .
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION
-ARG GOFLAGS_TAGS
 ARG RETYC_CORE_VERSION
 # The core's version also goes into the driver: it opens the User-Agent the API checks (426).
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath ${GOFLAGS_TAGS} \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags "-s -w -X github.com/retyc/retycfs-k8s-csi/internal/driver.DriverVersion=${VERSION} \
     -X github.com/retyc/retycfs-k8s-csi/internal/retycclient.CoreVersion=${RETYC_CORE_VERSION}" \
     -o /retycfs-k8s-csi .

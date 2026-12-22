@@ -191,7 +191,7 @@ func spaceOf(d *api.Dataroom) Space {
 	sp := Space{
 		ID: d.ID, Title: d.Title, CreatedAt: d.CreatedAt,
 		StorageCapacity: d.StorageCapacity, StorageUsed: d.StorageUsed, VersioningEnabled: d.VersioningEnabled,
-		Role: d.Role, SourceSnapshotID: d.SourceSnapshotID, Status: d.Status, DeletedAt: d.DeletedAt,
+		Role: d.Role, SourceSnapshotID: d.SourceSnapshotID, Status: d.Status,
 	}
 	if d.RestoreStatus != nil {
 		sp.RestoreStatus = *d.RestoreStatus

@@ -156,9 +156,9 @@ func TestLive(t *testing.T) {
 	if _, err := c.DeleteSpace(ctx, created.ID); !retycclient.IsSpaceGone(err) {
 		t.Fatalf("second delete: want the API's DATAROOM_NOT_FOUND, got %v", err)
 	}
-	// The deletion is asynchronous: the space stays listed, deleted, until the API purges it.
-	if sp = find(); sp != nil && !sp.Deleted() {
-		t.Fatalf("space listed after delete, but not deleted: status %q", sp.Status)
+	// The deletion is asynchronous: the core library hides the space until the API purges it.
+	if sp = find(); sp != nil {
+		t.Fatalf("space still listed after delete: status %q", sp.Status)
 	}
 	if err := c.UpdateSpace(ctx, created.ID, &larger, nil); !retycclient.IsNotFound(err) {
 		t.Fatalf("update a deleted space: want not_found, got %v", err)

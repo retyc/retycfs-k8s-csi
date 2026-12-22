@@ -83,7 +83,7 @@ tofu apply                   # one or two VMs, depending on CLUSTER_MODE, provis
 Then, from the repo root:
 
 ```sh
-make image-dev vm-load       # dev only: build the driver and load it into the VMs
+make image vm-load           # dev only: build the driver and load it into the VMs
 make vm-helm                 # the chart, in the namespace retycfs-system
 make shell-server            # then: kubectl -n retycfs-system get pods (make shell-agent: the agent)
 ```
@@ -111,18 +111,18 @@ retyc machine approve <enrollment-id> --fingerprint XXXX-... -y   # the dev org 
 The dev values set `image.pullPolicy: IfNotPresent`: the image imported by `make vm-load` is never pulled from a
 registry.
 
-The mount pods pull the development CLI (`ghcr.io/retyc/retyc-cli-dev:master`), set in the values; `make image-dev` builds
-the driver with `-tags dev` (it honours `RETYC_INSECURE`). To test an unpublished CLI in the mount pods, build its image
+The mount pods pull the chart's retyc-cli release. The dev values set `RETYC_INSECURE`, for the dev API's certificate, on
+the driver and on the mount pods. To test an unpublished CLI in the mount pods, build its image
 in the CLI repository, import it into every node and point `mount.image` at it:
 
 ```sh
-docker save ghcr.io/retyc/retyc-cli-dev:<tag> | incus exec retycfs-csi -- k3s ctr images import -
-docker save ghcr.io/retyc/retyc-cli-dev:<tag> | incus exec retycfs-csi-agent -- k3s ctr images import -   # multi mode
+docker save ghcr.io/retyc/retyc-cli:<tag> | incus exec retycfs-csi -- k3s ctr images import -
+docker save ghcr.io/retyc/retyc-cli:<tag> | incus exec retycfs-csi-agent -- k3s ctr images import -   # multi mode
 ```
 
-`mount.image.tag` of `examples/helm-values/dev-vm-values.yaml` must name the same tag.
+`mount.image.tag`, in `examples/helm-values/dev-vm-values.yaml`, must name the same tag.
 
-After a change: `make image-dev vm-load vm-restart` for the driver, `make vm-helm` for the chart, which first copies
+After a change: `make image vm-load vm-restart` for the driver, `make vm-helm` for the chart, which first copies
 this repo into the server, at `/src` (`make vm-sync`, without `vm/.env.local`). `tofu destroy`, in `vm/`, deletes the
 VMs; after a change of `CLUSTER_MODE`, `tofu apply` adds or removes the agent. `make vm-stop` shuts the VMs down,
 keeping them; `tofu apply`, in `vm/`, starts them again.

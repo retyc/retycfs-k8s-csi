@@ -42,8 +42,7 @@ func pathIDs(r *http.Request, names ...string) ([]string, error) {
 }
 
 // space returns the storage space spaceID as the identity's listing gives it, 404 when the identity
-// does not see it (an ID is only ever acted on as the API spells it), 409 when it is deleted and only
-// listed until the API purges it.
+// does not see it (an ID is only ever acted on as the API spells it) or it is deleted.
 func space(ctx context.Context, retyc *retycclient.Client, spaceID string) (*retycclient.Space, error) {
 	list, err := retyc.ListSpaces(ctx)
 	if err != nil {
@@ -52,9 +51,6 @@ func space(ctx context.Context, retyc *retycclient.Client, spaceID string) (*ret
 	i := slices.IndexFunc(list.Items, func(sp retycclient.Space) bool { return sp.ID == spaceID })
 	if i < 0 {
 		return nil, errorf(http.StatusNotFound, fmt.Sprintf("the identity sees no storage space %s", spaceID))
-	}
-	if list.Items[i].Deleted() {
-		return nil, errorf(http.StatusConflict, fmt.Sprintf("storage space %s is being deleted", spaceID))
 	}
 
 	return &list.Items[i], nil

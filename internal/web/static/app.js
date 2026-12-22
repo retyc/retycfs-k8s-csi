@@ -69,8 +69,7 @@
   // owned by its identity).
   function statusBadges(v) {
     var out = [];
-    if (v.status === 'deleted') out.push(badge('deleting', 'missing'));
-    else if (v.status === 'expired') out.push(badge('expired', 'warn'));
+    if (v.status === 'expired') out.push(badge('expired', 'warn'));
     if (v.orphan) out.push(badge('orphan', 'orphan'));
     if (v.provisioning) {
       var b = badge('provisioning', 'info');
@@ -106,7 +105,6 @@
     { id: 'orphan', label: 'Orphan', test: function (v) { return v.orphan; } },
     { id: 'full', label: 'Near full', test: function (v) { return usage(v) >= 0.8; } },
     { id: 'provisioning', label: 'Provisioning', test: function (v) { return !!v.provisioning; } },
-    { id: 'deleting', label: 'Deleting', test: function (v) { return v.status === 'deleted'; } },
     { id: 'shared', label: 'Shared', test: function (v) { return !!v.role && v.role !== 'owner'; } }
   ];
 
@@ -248,7 +246,7 @@
   function overview(onChange) {
     var vols = state.volumes;
     var used = 0, reserved = 0;
-    vols.forEach(function (v) { if (v.status !== 'deleted') { used += v.used || 0; reserved += v.capacity || 0; } });
+    vols.forEach(function (v) { used += v.used || 0; reserved += v.capacity || 0; });
     var chips = el('div', { class: 'chips', role: 'group', 'aria-label': 'Filter by status' });
     function chip(id, label, n) {
       var c = el('button', { type: 'button', class: 'chip' + (state.filterStatus === id ? ' active' : '') + (id && n ? ' has' : ''),
@@ -306,7 +304,7 @@
         return;
       }
       var rows = list.map(function (v) {
-        var tr = el('tr', { class: 'clickable' + (v.status === 'deleted' ? ' dim' : ''), tabindex: '0', role: 'link',
+        var tr = el('tr', { class: 'clickable', tabindex: '0', role: 'link',
           'aria-label': 'Volume ' + (v.name || v.spaceID) }, [
           el('td', { class: 'wrap' }, [el('span', { class: 'primary', text: dash(v.name) }), sub(v.spaceID, 'mono')]),
           el('td', { class: 'wrap' }, v.pvc
@@ -416,14 +414,8 @@
       el('div', { class: 'title-row' }, [el('h1', { text: dash(v.name) })].concat(statusBadges(v), [el('span', { class: 'spacer' }), v.orphan ? deleteBtn : null])),
       v.orphan ? el('div', { class: 'alert warn', text: 'No PersistentVolume uses this storage space: it can be deleted.' }) : null,
       v.provisioning ? el('div', { class: 'alert', text: 'This storage space is ' + v.provisioning + '.' }) : null,
-      v.status === 'deleted' ? el('div', { class: 'alert', text: 'This storage space is being deleted: the Retyc API purges it in the background.' }) : null,
       facts, membersBox, snapsBox);
 
-    if (v.status === 'deleted') {
-      membersBox.remove();
-      if (snapsBox) snapsBox.remove();
-      return;
-    }
     loadMembers();
     if (snapsBox) loadSnapshots();
 

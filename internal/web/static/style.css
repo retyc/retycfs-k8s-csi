@@ -170,7 +170,6 @@ tbody tr:last-child td { border-bottom: 0; }
 tr.clickable { cursor: pointer; }
 tr.clickable:hover td { background: var(--accent-soft); }
 tr.clickable:hover .primary { color: var(--accent); }
-tr.dim td { color: var(--text-3); }
 td.num, th.num { text-align: right; white-space: nowrap; }
 td.wrap { word-break: break-word; }
 td.usage { min-width: 220px; }

@@ -118,14 +118,18 @@ func TestCheckEnrollerOptions(t *testing.T) {
 	}
 }
 
-// A plain http API, without RETYC_INSECURE (which only a development build honours), is refused at
-// startup rather than at each call.
+// A plain http API, without RETYC_INSECURE, is refused at startup rather than at each call.
 func TestRetycClientRefusesPlainHTTP(t *testing.T) {
 	t.Setenv(envAPIBaseURL, "http://api.retyc.example")
-	t.Setenv("RETYC_INSECURE", "")
+	t.Setenv(envInsecure, "")
 	if _, err := newRetycClient(); err == nil || !strings.Contains(err.Error(), "plain http") {
 		t.Fatalf("newRetycClient = %v, want a startup error", err)
 	}
+	t.Setenv(envInsecure, "true")
+	if _, err := newRetycClient(); err != nil {
+		t.Fatalf("http with RETYC_INSECURE: %v", err)
+	}
+	t.Setenv(envInsecure, "")
 	t.Setenv(envAPIBaseURL, "https://api.retyc.example")
 	if _, err := newRetycClient(); err != nil {
 		t.Fatalf("https: %v", err)
