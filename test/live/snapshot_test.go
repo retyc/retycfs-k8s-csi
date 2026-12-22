@@ -69,6 +69,17 @@ func TestLiveSnapshots(t *testing.T) {
 		_, err := s.DeleteVolume(context.WithoutCancel(ctx), &csi.DeleteVolumeRequest{VolumeId: srcID})
 		cleanup("source volume", err)
 	}()
+	// Its PV, as csi-provisioner creates it: CreateSnapshot reads the volume's identity there (no
+	// Secret named: the driver's own).
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-" + srcID},
+		Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{
+			CSI: &corev1.CSIPersistentVolumeSource{Driver: driver.DriverName, VolumeHandle: srcID},
+		}},
+	}
+	if _, err := s.Kube.CoreV1().PersistentVolumes().Create(ctx, pv, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create the source's PV: %v", err)
+	}
 
 	// A snapshot, then the same CreateSnapshot again (a lost answer): the API refuses the name, the
 	// driver finds the snapshot by it.
